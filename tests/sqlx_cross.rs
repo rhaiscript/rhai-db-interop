@@ -1117,7 +1117,7 @@ mod mysql {
     #[test]
     #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
     fn mysql_date_time() {
-        with_mysql_empty(|runtime, db| super::super::sqlx::exercise_mysql_date_time(runtime, db));
+        with_mysql_empty(super::super::sqlx::exercise_mysql_date_time);
     }
 
     #[test]

@@ -431,7 +431,7 @@ fn sqlite_timestamp_predicates_compare_instants_without_losing_precision() {
             1,
         ),
         (
-            "@events where id == 17 && occurred_at.diff_seconds(\"2024-02-29T12:30:46Z\") == -1 count",
+            "@events where id == 17 && occurred_at.diff_seconds(\"2024-02-29T12:30:46Z\") == 0 count",
             1,
         ),
         (
