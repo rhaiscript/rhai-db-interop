@@ -101,7 +101,7 @@ handoff with progress and newly agreed decisions after each slice.
   `src/expression.rs`, tests under `tests/`, and registration through
   `db::register` on a Rhai engine.
 - Features are `db-sea-orm`, `db-sqlx` (adapters), and `db-sqlite`,
-  `db-postgres` (drivers). An adapter without a driver is a `compile_error!`.
+  `db-postgres`, `db-mysql` (drivers). An adapter without a driver is a `compile_error!`.
   Shared SQL translation lives in `src/sql.rs`.
 - The `db-sea-orm` feature provides a SeaORM 2.x adapter with an
   application-supplied pool, registered entities, a dedicated worker, typed
@@ -832,12 +832,23 @@ blindly retried.
 Independent of Phases 3–5 once the SeaORM slice is stable; adapters that lack
 support simply reject the syntax.
 
-### MySQL integration
+### MySQL integration (done)
 
-Implement and validate MySQL support separately from the core PostgreSQL and
-SQLite work. Exercise real MySQL reads, expressions, writes, type conversions,
-and failures; verify matched-row update counts because MySQL may report changed
-rows instead. Existing MySQL SQL generation is not execution validation.
+All three adapters support MySQL (`db-mysql`), verified against MySQL 8.4 in a
+container: SQLx, SeaORM and Diesel each pass the 9 `mysql_` tests (shared
+contract, transactions, write/read/script state, mutation guard, foreign key
+failure, concurrent updates, date/time) plus a check that an unchanged update
+still counts as matched (all three clients set `CLIENT_FOUND_ROWS`). CI runs them.
+Design notes:
+- No `RETURNING`: inserts are read back by key (supplied values or
+  `LAST_INSERT_ID`) via `Outcome::InsertedReadback`.
+- Integer `/` becomes `DIV`; `ROUND` goes through `DECIMAL` to avoid binary
+  double rounding; date/time functions use native `DATE_ADD`, `TIMESTAMPDIFF`,
+  `DATE_FORMAT` etc.
+- `TimestampWithTimeZone` columns are rejected (no such MySQL type).
+- Inline column `REFERENCES` is ignored by MySQL; use table-level `FOREIGN KEY`.
+- The post-insert-trigger test is skipped (MySQL triggers cannot update their
+  own table). The PostgreSQL shared-pool tests remain unrun on MySQL.
 
 ### Relations: the `with` clause
 

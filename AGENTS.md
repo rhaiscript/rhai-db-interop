@@ -52,7 +52,12 @@ cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --
   export RHAI_TEST_POSTGRES_URL=postgres://rhai_test:ci-only-password@localhost:5432/rhai_test
   ```
 
-  Remove the container when done.
+  ```sh
+  docker run -d --name rhai-mysql -e MYSQL_ROOT_PASSWORD=ci-only-password -e MYSQL_DATABASE=rhai_test -p 3306:3306 mysql:8.4
+  export RHAI_TEST_MYSQL_URL=mysql://root:ci-only-password@127.0.0.1:3306/rhai_test
+  ```
+
+  Use `127.0.0.1` for MySQL (Diesel treats `localhost` as a socket), add `db-mysql` to the features and filter with `mysql`. Diesel's MySQL feature needs `libmariadb-dev` and `pkg-config` installed. Disk is small: run one database at a time and delete `target/debug/incremental` between runs. Remove the containers when done.
 - **Windows:** containers are not available; use the locally installed test databases.
 
 Cloud agents have no PostgreSQL: do not report those tests as passed; leave them to CI.

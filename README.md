@@ -8,8 +8,8 @@ provides the backend through `register` on a Rhai engine. The optional
 `db-sea-orm` feature provides a SeaORM 2.x adapter, and `db-sqlx` provides a
 SQLx adapter using registered `SqlxTable` definitions. `db-diesel` provides a
 synchronous Diesel adapter over an r2d2 pool using `DieselTable` definitions
-(it uses `sea-query` internally to build SQL). Enable `db-sqlite`
-and/or `db-postgres` to select the database drivers (at least one is required
+(it uses `sea-query` internally to build SQL). Enable `db-sqlite`,
+`db-postgres` and/or `db-mysql` to select the database drivers (at least one is required
 for either adapter).
 
 ```rhai
@@ -261,6 +261,14 @@ cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --
 Each PostgreSQL test creates and removes a unique schema; interrupted tests
 may leave schemas behind. The two excluded tests reproduce an unresolved
 shared-pool write-outcome risk described in `DB-HANDOFF.md`.
+
+MySQL tests (`mysql_`, ignored) need `RHAI_TEST_MYSQL_URL` (for example
+`mysql://root:ci-only-password@127.0.0.1:3306/rhai_test`; use `127.0.0.1`, as
+the Diesel client treats `localhost` as a Unix socket). Diesel's MySQL driver
+needs the client library (`libmysqlclient-dev` or `libmariadb-dev`) installed,
+and so does any build that enables `db-diesel` with `db-mysql`. MySQL has no
+time zone aware timestamp column, so `TimestampWithTimeZone` columns are
+rejected there.
 
 ## License
 
