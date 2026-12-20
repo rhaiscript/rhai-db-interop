@@ -787,6 +787,17 @@ representation. Implement Diesel and SQLx together; implement REST separately.
 Exercise equivalent reads, writes, type conversions, and transaction
 guarantees with real databases.
 
+- **Diesel status:** implemented (`db-diesel`, `src/db/diesel.rs`) over
+  application-supplied r2d2 pools (`DieselPool`, SQLite/PostgreSQL), with
+  `sea-query` as an internal SQL builder (user choice; not exposed). It is
+  synchronous (no tokio). SQL is bound through a custom `QueryFragment`
+  (`DynQuery`) and rows are decoded with `Row::get_value`. Table definition
+  and request planning are shared with SQLx in `src/db/plan.rs`
+  (`DieselTable`/`SqlxTable` are the same type). Tests are ported from SQLx
+  (`tests/db/diesel*.rs`): SQLite 66 passed; PostgreSQL tests compile only and
+  have never run. r2d2 pools cannot be closed, so no closed-pool test exists;
+  an unreachable pool reports "database connection is closed or unavailable".
+  Dependency advisory checks for `diesel` are outstanding.
 - **Status:** SQLx is implemented (`db-sqlx`, `src/db/sqlx.rs`) for SQLite and
   PostgreSQL pools; Diesel and REST remain. SQL translation (expressions,
   functions, date/time, value conversion) was moved from `sea_orm.rs` into the
