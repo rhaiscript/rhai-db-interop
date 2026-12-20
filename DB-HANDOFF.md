@@ -98,7 +98,7 @@ handoff with progress and newly agreed decisions after each slice.
 - This crate always provides the backend-neutral contract (no `db` feature):
   reads, mutations, and expression translation, tested with a mock backend:
   `src/database.ungram`, `src/database.generated`, `src/lib.rs`,
-  `src/expression.rs`, tests under `tests/db`, and registration through
+  `src/expression.rs`, tests under `tests/`, and registration through
   `db::register` on a Rhai engine.
 - Features are `db-sea-orm`, `db-sqlx` (adapters), and `db-sqlite`,
   `db-postgres` (drivers). An adapter without a driver is a `compile_error!`.
@@ -794,7 +794,7 @@ guarantees with real databases.
   (`DynQuery`) and rows are decoded with `Row::get_value`. Table definition
   and request planning are shared with SQLx in `src/plan.rs`
   (`DieselTable`/`SqlxTable` are the same type). Tests are ported from SQLx
-  (`tests/db/diesel*.rs`): SQLite 66 passed; PostgreSQL tests compile only and
+  (`tests/diesel*.rs`): SQLite 66 passed; PostgreSQL tests compile only and
   have never run. r2d2 pools cannot be closed, so no closed-pool test exists;
   an unreachable pool reports "database connection is closed or unavailable".
   Dependency advisory checks for `diesel` are outstanding.
@@ -807,7 +807,7 @@ guarantees with real databases.
   registered with `SqlxTable` (name, `ColumnType`s, flags, key). Inserts use
   `RETURNING`. MySQL is unsupported. SQLite tests (ported 1:1 from SeaORM,
   including cross-backend scenarios) pass locally. The SQLx PostgreSQL tests
-  (`tests/db/sqlx_cross.rs`, ignored, need `RHAI_TEST_POSTGRES_URL`) are wired
+  (`tests/sqlx_cross.rs`, ignored, need `RHAI_TEST_POSTGRES_URL`) are wired
   into CI and compile, but have never been run; PostgreSQL decoding for SQLx
   is unverified.
 - **Diesel:** Use Diesel's native stack; do not require SeaORM or sea-query.
@@ -964,7 +964,7 @@ cargo clippy --features db-sqlx,db-sqlite,db-postgres --tests -- -D warnings
 cargo fmt --all -- --check
 ```
 
-SQLx tests mirror SeaORM's (`tests/db/sqlx.rs`, `sqlx_cross.rs`, with
+SQLx tests mirror SeaORM's (`tests/sqlx.rs`, `sqlx_cross.rs`, with
 SeaORM-shaped shims in `sqlx_compat.rs`/`sqlx_entities.rs`). Intentional
 difference: SQLx inserts use `RETURNING`, so a post-insert trigger cannot cause
 the "inserted record could not be read" error. PostgreSQL tests are compiled
@@ -1025,4 +1025,4 @@ replace validation of subsequent changes.
 
 **Layout change:** the former `src/db/` directory was flattened into `src/`;
 `db::*` items now live at the crate root (e.g. `rhai_db_interop::register`,
-`rhai_db_interop::sqlx`). The test directory `tests/db/` is unchanged.
+`rhai_db_interop::sqlx`). Tests were flattened too: `tests/main.rs` is the single `db` test target (`autotests = false`), so `--test db` is unchanged.
