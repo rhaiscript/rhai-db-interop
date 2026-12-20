@@ -43,4 +43,16 @@ PostgreSQL tests are `#[ignore]` and need `RHAI_TEST_POSTGRES_URL` (a dedicated 
 cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
 ```
 
+### Test databases
+
+- **Linux:** run PostgreSQL and MySQL in containers (start `dockerd` if `docker info` fails; Docker works in the agent environment). Never skip database tests as "unverifiable" there. For example:
+
+  ```sh
+  docker run -d --name rhai-pg -e POSTGRES_USER=rhai_test -e POSTGRES_PASSWORD=ci-only-password -e POSTGRES_DB=rhai_test -p 5432:5432 postgres:16
+  export RHAI_TEST_POSTGRES_URL=postgres://rhai_test:ci-only-password@localhost:5432/rhai_test
+  ```
+
+  Remove the container when done.
+- **Windows:** containers are not available; use the locally installed test databases.
+
 Cloud agents have no PostgreSQL: do not report those tests as passed; leave them to CI.
