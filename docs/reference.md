@@ -122,7 +122,8 @@ array yields false (`in`) or true (`!in`).
 - Ordering uses native storage order and needs a consistent, strictly comparable representation per
   column.
 
-MySQL has no time-zone-aware timestamp column, so `TimestampWithTimeZone` columns are rejected there.
+> [!NOTE]
+> MySQL has no time-zone-aware timestamp column, so `TimestampWithTimeZone` columns are rejected there.
 
 ## 6. Transactions and sessions
 
@@ -144,10 +145,12 @@ MySQL has no time-zone-aware timestamp column, so `TimestampWithTimeZone` column
   and keep the runtime driving the pool alive. Calling directly on a single-threaded runtime that
   drives the pool can deadlock; the worker cannot detect every stalled external runtime.
 - **Diesel:** synchronous over r2d2; no runtime needed.
-- **Open issue:** when independent backends share one PostgreSQL pool, shutting one down while others
-  are active has intermittently reported database errors, and an update can commit despite such an
-  error. It was reproduced with direct SeaORM calls across short-lived Tokio runtimes; the cause is
-  not established. See `DB-HANDOFF.md`.
+
+> [!WARNING]
+> **Open issue:** when independent backends share one PostgreSQL pool, shutting one down while others
+> are active has intermittently reported database errors, and an update can commit despite such an
+> error. It was reproduced with direct SeaORM calls across short-lived Tokio runtimes; the cause is
+> not established. See `DB-HANDOFF.md`.
 
 ## 8. Guards and read-only mode
 
@@ -156,9 +159,11 @@ MySQL has no time-zone-aware timestamp column, so `TimestampWithTimeZone` column
 - `guard_mutations(backend, |model, mutation| ...)` wraps a backend. The callback receives the model
   name and proposed mutation; returning an error prevents it. No callback means writes are allowed.
 - Script expressions are evaluated before the callback; backend validation may happen afterwards.
-- A guard does not stop other access to the database. Use database permissions for a real boundary.
 - The crate has no built-in confirmation prompt; the host implements it, including cancellation.
   REPL integration has not been verified.
+
+> [!CAUTION]
+> A guard does not stop other access to the database. Use database permissions for a real boundary.
 
 ```rust,ignore
 let session = Arc::new(backend.session());

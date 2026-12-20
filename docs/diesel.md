@@ -70,8 +70,10 @@ let n: i64 = engine.eval("@users where active count")?;
 Same API as the [SeaORM guide](sea-orm.md#5-sessions-and-transactions): `backend.session()`,
 `rollback_if_open()`, `db::guard_mutations(..)`, `set_default_timezone(..)`.
 
+> [!WARNING]
+> In-memory SQLite exists per connection: use `max_size(1)` for `:memory:`.
+
 ## Notes
 
-- In-memory SQLite exists per connection: use `max_size(1)` for `:memory:`.
 - Diesel pools have no explicit close; dropping releases connections.
 - Syntax: [tutorial](syntax-tutorial.md). Semantics: [reference](reference.md).

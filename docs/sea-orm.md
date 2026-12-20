@@ -99,8 +99,10 @@ db::register(&mut engine, guarded)?;
 `backend.set_default_timezone("America/New_York")?` (before creating sessions) interprets
 offset-free timestamps in that zone; default is UTC.
 
+> [!WARNING]
+> Shared PostgreSQL pools can report spurious errors when one backend shuts down while others
+> are active (see [`DB-HANDOFF.md`](../DB-HANDOFF.md)).
+
 ## Notes
 
 - Date/time rules: [reference](reference.md). Syntax: [tutorial](syntax-tutorial.md).
-- Shared PostgreSQL pools can report spurious errors when one backend shuts down while others
-  are active (see [`DB-HANDOFF.md`](../DB-HANDOFF.md)).
