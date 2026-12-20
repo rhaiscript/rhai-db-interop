@@ -1,11 +1,11 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use rhai_db_interop::db::{
-    self, AssignmentOp, Backend, Condition, DateUnit, Field, FieldInfo, FieldType, Function, Model,
-    Mutation, MutationResult, Operator, Read, ReadResult,
-};
 use rhai_db_interop::rhai::{Dynamic, Engine, EvalAltResult, Map, Module, Scope};
+use rhai_db_interop::{
+    self as db, AssignmentOp, Backend, Condition, DateUnit, Field, FieldInfo, FieldType, Function,
+    Model, Mutation, MutationResult, Operator, Read, ReadResult,
+};
 
 #[derive(Default)]
 struct TestBackend {

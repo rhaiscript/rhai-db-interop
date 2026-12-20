@@ -1,7 +1,7 @@
 //! Minimal stand-ins for the SeaORM connection API, so the SQLx tests can
 //! reuse the scripts and assertions of the SeaORM tests unchanged.
 
-use rhai_db_interop::db::sqlx::{SqlxBackend, SqlxPool};
+use rhai_db_interop::sqlx::{SqlxBackend, SqlxPool};
 #[cfg(feature = "db-postgres")]
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 #[cfg(feature = "db-sqlite")]

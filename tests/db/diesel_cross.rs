@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rhai_db_interop::db;
+use rhai_db_interop as db;
 use rhai_db_interop::rhai::{Array, Dynamic, Engine, Map};
 
 use super::diesel_compat::{ConnectOptions, Database, DatabaseConnection};

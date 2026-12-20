@@ -1,13 +1,13 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use rhai_db_interop::db::{
-    self,
+use rhai_db_interop::rhai::{Dynamic, Engine, Map};
+use rhai_db_interop::{
+    self as db,
     sqlx::{ColumnType, SqlxBackend, SqlxTable},
     Assignment, AssignmentOp, Backend, Condition, Mutation, MutationResult, Read, Selection,
     SortDirection, SortKey,
 };
-use rhai_db_interop::rhai::{Dynamic, Engine, Map};
 
 use super::sqlx_compat::{
     new_backend, ConnectOptions, Database, DatabaseBackend, DatabaseConnection,
@@ -1733,7 +1733,7 @@ fn sqlite_mutation_contract_insert_update_and_delete() {
         .mutate(
             "users",
             Mutation::Update {
-                target: Some(rhai_db_interop::db::Read::Key(vec![Dynamic::from(45_i64)])),
+                target: Some(rhai_db_interop::Read::Key(vec![Dynamic::from(45_i64)])),
                 assignments: vec![Assignment {
                     field: "age".into(),
                     op: AssignmentOp::Add,
@@ -1749,7 +1749,7 @@ fn sqlite_mutation_contract_insert_update_and_delete() {
         .mutate(
             "users",
             Mutation::Delete {
-                target: Some(rhai_db_interop::db::Read::Key(vec![Dynamic::from(45_i64)])),
+                target: Some(rhai_db_interop::Read::Key(vec![Dynamic::from(45_i64)])),
                 all: false,
             },
         )
@@ -1819,9 +1819,7 @@ fn sqlite_mutations_reject_ordering_limit_and_offset() {
     let records = backend
         .read("users", Read::Filter(Condition::Field("active".into())), 10)
         .unwrap();
-    assert!(
-        matches!(records, rhai_db_interop::db::ReadResult::Records(records) if records.len() == 2)
-    );
+    assert!(matches!(records, rhai_db_interop::ReadResult::Records(records) if records.len() == 2));
 }
 
 #[test]

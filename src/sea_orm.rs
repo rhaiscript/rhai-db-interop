@@ -851,7 +851,7 @@ fn record<E: EntityTrait>(model: &E::Model) -> Result<Map, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{DateUnit, Function};
+    use crate::{DateUnit, Function};
     use sea_orm::entity::prelude::*;
     use sea_orm::sea_query::{MysqlQueryBuilder, PostgresQueryBuilder, Query, SqliteQueryBuilder};
 

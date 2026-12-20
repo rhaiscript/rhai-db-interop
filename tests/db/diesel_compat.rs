@@ -10,7 +10,7 @@ use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::sqlite::SqliteConnection;
 #[cfg(feature = "db-postgres")]
 use diesel::PgConnection;
-use rhai_db_interop::db::diesel::{DieselBackend, DieselPool};
+use rhai_db_interop::diesel::{DieselBackend, DieselPool};
 
 #[derive(Clone)]
 pub enum DatabaseConnection {

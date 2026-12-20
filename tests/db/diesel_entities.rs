@@ -1,9 +1,9 @@
 //! SeaORM-shaped entities, snapshots and backend wrapper over Diesel, so the
 //! cross-backend scenarios match `cross_backend.rs` line for line.
 
-use rhai_db_interop::db::diesel::{ColumnType, DieselBackend, DieselTable};
-use rhai_db_interop::db::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
+use rhai_db_interop::diesel::{ColumnType, DieselBackend, DieselTable};
 use rhai_db_interop::rhai::EvalAltResult;
+use rhai_db_interop::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
 
 use super::diesel_compat::DatabaseConnection;
 
