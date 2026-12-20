@@ -601,6 +601,27 @@ fn exercise(db: DatabaseConnection, postgres: bool) {
         ("@numbers where amount.abs == 2.45 count", 2),
         ("@numbers where sign(amount) == -1 count", 1),
         ("@numbers where (amount ?? 0.0).abs == 0.0 count", 2),
+        (
+            "@users where (if age >= 18 { \"adult\" } else { \"minor\" }) == \"adult\" count",
+            3,
+        ),
+        (
+            "@users where (if age > 25 { 3 } else if age > 15 { 2 } else { 1 }) == 2 count",
+            2,
+        ),
+        ("@users where (if age > 25 { 1 }) == 1 count", 1),
+        ("@users where (if true { age } else { 0 }) == 30 count", 1),
+        (
+            "@users where (if false { 1 } else if age > 25 { 2 }) == 2 count",
+            1,
+        ),
+        ("@users where (() ?? age) == 30 count", 1),
+        ("@users where (5 ?? age) == 5 count", 4),
+        ("@users where (if age > 25 { 1 }) == () count", 3),
+        (
+            "let big = 25; @users where (if age > big { \"x\" } else { name }) == \"Bea\" count",
+            1,
+        ),
     ] {
         assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
     }
