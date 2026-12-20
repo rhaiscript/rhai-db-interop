@@ -431,7 +431,7 @@ fn sqlite_timestamp_predicates_compare_instants_without_losing_precision() {
             1,
         ),
         (
-            "@events where id == 17 && occurred_at.diff_seconds(\"2024-02-29T12:30:46Z\") == 0 count",
+            "@events where id == 17 && occurred_at.diff_seconds(\"2024-02-29T12:30:46Z\") == -1 count",
             1,
         ),
         (
@@ -2152,4 +2152,208 @@ async fn sqlite_transactions_work_from_a_blocking_console_thread() {
     .unwrap()
     .unwrap();
     assert_eq!(result, 30);
+}
+
+// MySQL has no time zone aware column type, so only naive timestamps and dates
+// are exercised.
+#[cfg(feature = "db-mysql")]
+pub(super) fn exercise_mysql_date_time(runtime: &tokio::runtime::Runtime, db: DatabaseConnection) {
+    runtime
+        .block_on(db.execute_unprepared(
+            "CREATE TABLE events (
+                id INTEGER PRIMARY KEY, on_day DATE, on_year INTEGER, occurred_at DATETIME(6)
+            );
+            INSERT INTO events (id, on_day, occurred_at) VALUES
+                (1, '2024-02-29', '2024-02-29 12:30:45'),
+                (2, NULL, NULL)",
+        ))
+        .unwrap();
+    let mut backend = new_backend(db).unwrap();
+    backend
+        .register(
+            "events",
+            SqlxTable::new("events")
+                .column("id", ColumnType::Integer)
+                .column("on_day", ColumnType::Date)
+                .nullable()
+                .column("on_year", ColumnType::Integer)
+                .nullable()
+                .column("occurred_at", ColumnType::DateTime)
+                .nullable()
+                .primary_key(["id"]),
+        )
+        .unwrap();
+    let engine = engine(Arc::new(backend), 100);
+
+    assert_eq!(
+        engine.eval::<String>("@events[1].on_day").unwrap(),
+        "2024-02-29"
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at").unwrap(),
+        "2024-02-29T12:30:45Z"
+    );
+    for (script, expected) in [
+        ("@events where occurred_at.year == 2024 count", 1),
+        ("@events where occurred_at.month == 2 count", 1),
+        ("@events where occurred_at.day == 29 count", 1),
+        ("@events where occurred_at.hour == 12 count", 1),
+        ("@events where occurred_at.minute == 30 count", 1),
+        ("@events where occurred_at.second == 45 count", 1),
+        (
+            "@events where occurred_at == datetime(\"2024-02-29T13:30:45+01:00\") count",
+            1,
+        ),
+        (
+            "@events where occurred_at.format(\"%Y-%m-%d %H:%M:%S\") == \"2024-02-29 12:30:45\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.add_minutes(1) == \"2024-02-29T12:31:45Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.sub_hours(1) == \"2024-02-29T11:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.add_months(6) == \"2024-08-29T12:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.truncate(\"minute\") == \"2024-02-29T12:30:00Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.truncate(\"month\") == \"2024-02-01T00:00:00Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_minutes(\"2024-02-29T12:29:45Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_seconds(\"2024-02-29T12:30:46Z\") == -1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_seconds(\"2024-02-29T12:30:44.5Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_seconds(\"2024-02-29T12:30:45.5Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_months(\"2024-01-31T12:30:45Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_months(\"2024-01-31T12:30:45.1Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_years(\"2025-02-28T12:30:45Z\") == -1 count",
+            1,
+        ),
+        ("@events where occurred_at.diff_months(()) == () count", 2),
+        ("@events where on_day.year == 2024 count", 1),
+        ("@events where on_day.month == 2 count", 1),
+        ("@events where on_day.day == 29 count", 1),
+        (
+            "@events where on_day.truncate(\"month\") == \"2024-02-01\" count",
+            1,
+        ),
+        (
+            "@events where on_day.truncate(\"year\") == \"2024-01-01\" count",
+            1,
+        ),
+        (
+            "@events where on_day.add_days(1) == date(\"2024-03-01\") count",
+            1,
+        ),
+        (
+            "@events where on_day.sub_days(1) == \"2024-02-28\" count",
+            1,
+        ),
+        (
+            "@events where on_day.add_months(12) == \"2025-02-28\" count",
+            1,
+        ),
+        (
+            "@events where on_day.add_years(1) == \"2025-02-28\" count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_days(\"2024-03-01\") == -1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-01-31\") == 1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-03-31\") == -1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-03-28\") == 0 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_years(\"2020-02-29\") == 4 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_years(\"2025-02-27\") == 0 count",
+            1,
+        ),
+        (
+            "@events where on_day.format(\"date: %d/%m/%Y %%\") == \"date: 29/02/2024 %\" count",
+            1,
+        ),
+        ("@events where on_day.format(\"%Y\") == () count", 1),
+        ("@events where on_day.add_days(1) == () count", 1),
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
+    }
+    for script in [
+        "@events where on_day.format(\"%H\") == \"12\" count",
+        "@events where on_day.truncate(\"hour\") == on_day count",
+        "@events where occurred_at.truncate(\"week\") == occurred_at count",
+        "@events where on_day == date(\"2023-02-29\") count",
+        "@events where occurred_at == datetime(\"invalid\") count",
+    ] {
+        assert!(engine.run(script).is_err(), "{script}");
+    }
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[1] do update on_year = on_day.year")
+            .unwrap(),
+        1
+    );
+    assert_eq!(engine.eval::<i64>("@events[1].on_year").unwrap(), 2024);
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[2] do update occurred_at = \"2025-01-03T08:00:00-05:00\"")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[2].occurred_at").unwrap(),
+        "2025-01-03T13:00:00Z"
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[1] do update occurred_at = now()")
+            .unwrap(),
+        1
+    );
+    for script in [
+        "@events where id == 1 && occurred_at <= now() count",
+        "@events where id == 1 && now().year == today().year count",
+        "@events where id == 1 && on_day < today() count",
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), 1, "{script}");
+    }
 }

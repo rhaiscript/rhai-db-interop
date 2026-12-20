@@ -6,6 +6,8 @@
 
 use chrono_tz::Tz;
 use rhai::Dynamic;
+#[cfg(feature = "db-mysql")]
+use sea_query::MysqlQueryBuilder;
 #[cfg(feature = "db-postgres")]
 use sea_query::PostgresQueryBuilder;
 #[cfg(feature = "db-sqlite")]
@@ -168,7 +170,9 @@ impl SqlTable {
                 ColumnType::TinyUnsigned
                 | ColumnType::SmallUnsigned
                 | ColumnType::Unsigned
-                | ColumnType::BigUnsigned => dialect == Dialect::Sqlite,
+                | ColumnType::BigUnsigned => dialect != Dialect::Postgres,
+                // MySQL has no time zone aware column type.
+                ColumnType::TimestampWithTimeZone => dialect != Dialect::MySql,
                 ty => matches!(
                     sql::common_type(ty),
                     FieldType::Boolean
@@ -211,8 +215,35 @@ pub(crate) enum Outcome {
     Records,
     /// The row stored by an insert (`RETURNING`).
     Inserted,
+    /// An insert on a database without `RETURNING`: the adapter reads the row
+    /// back with [`Readback::select`] after the insert.
+    InsertedReadback(Readback),
     /// The number of rows a write affected.
     Affected,
+}
+
+/// The key of a row inserted without `RETURNING`.
+pub(crate) struct Readback {
+    /// Each key column with its inserted value, or `None` when the database
+    /// generated it.
+    keys: Vec<(String, Option<Value>)>,
+}
+
+impl Readback {
+    /// Select the inserted row. `generated` is the last generated id.
+    pub(crate) fn select(&self, table: &SqlTable, generated: u64) -> Result<Statement, String> {
+        let mut select = select_statement(table);
+        for (name, value) in &self.keys {
+            let value = match value {
+                Some(value) => value.clone(),
+                None if generated != 0 => Value::BigUnsigned(Some(generated)),
+                None => return Err("inserted record could not be read".into()),
+            };
+            select.and_where(Expr::col(table.table_ref(name)).eq(Expr::val(value)));
+        }
+        select.limit(1);
+        Ok(Statement::Select(select))
+    }
 }
 
 pub(crate) enum Statement {
@@ -244,6 +275,8 @@ impl Statement {
             Dialect::Sqlite => Ok(self.build_with(&SqliteQueryBuilder)),
             #[cfg(feature = "db-postgres")]
             Dialect::Postgres => Ok(self.build_with(&PostgresQueryBuilder)),
+            #[cfg(feature = "db-mysql")]
+            Dialect::MySql => Ok(self.build_with(&MysqlQueryBuilder)),
             #[allow(unreachable_patterns)]
             _ => Err("this database is unsupported by the adapter".into()),
         }
@@ -434,6 +467,7 @@ pub(crate) fn mutation_plan(
                     columns.push((name.clone(), native));
                 }
             }
+            let inserted = columns.clone();
             let mut insert = SqlQuery::insert();
             insert.into_table(Alias::new(&table.table));
             if columns.is_empty() {
@@ -443,6 +477,27 @@ pub(crate) fn mutation_plan(
                 insert
                     .values(columns.into_iter().map(|(_, value)| Expr::val(value)))
                     .map_err(|error| error.to_string())?;
+            }
+            if dialect == Dialect::MySql {
+                // MySQL has no `RETURNING`: the row is read back by its key.
+                let keys = table
+                    .key
+                    .iter()
+                    .map(|name| {
+                        let value = inserted
+                            .iter()
+                            .find(|(column, _)| column == name)
+                            .map(|(_, value)| value.clone());
+                        (name.clone(), value)
+                    })
+                    .collect::<Vec<_>>();
+                if keys.iter().filter(|(_, value)| value.is_none()).count() > 1 {
+                    return Err("an insert must supply all but one generated key field".into());
+                }
+                return Ok(Plan {
+                    outcome: Outcome::InsertedReadback(Readback { keys }),
+                    statement: Statement::Insert(insert),
+                });
             }
             // Return the stored row from the same statement, so a failure
             // after the write cannot be reported for a row that was inserted.

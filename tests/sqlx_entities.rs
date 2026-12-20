@@ -156,6 +156,21 @@ async fn select_users(db: &DatabaseConnection, filter: &str) -> Result<Vec<UserR
                 })
             })
             .collect(),
+        #[cfg(feature = "db-mysql")]
+        DatabaseConnection::MySql(pool) => sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(UserRow {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    age: row.try_get("age")?,
+                    active: row.try_get("active")?,
+                    email: row.try_get("email")?,
+                })
+            })
+            .collect(),
     }
 }
 
