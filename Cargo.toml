@@ -13,6 +13,7 @@ db-sea-orm = ["dep:sea-query", "dep:chrono", "dep:chrono-tz", "dep:sea-orm", "de
 db-sqlx = ["dep:sea-query", "dep:chrono", "dep:chrono-tz", "dep:sqlx", "dep:sea-query-sqlx", "dep:tokio"]
 db-diesel = ["dep:sea-query", "dep:chrono", "dep:chrono-tz", "dep:diesel"]
 db-sqlite = ["diesel?/sqlite", "diesel?/r2d2", "sea-orm?/sqlx-sqlite", "sqlx?/sqlite", "sea-query-sqlx?/sqlx-sqlite", "sea-query?/backend-sqlite"]
+db-mysql = ["diesel?/mysql", "diesel?/r2d2", "sea-orm?/sqlx-mysql", "sqlx?/mysql", "sea-query-sqlx?/sqlx-mysql", "sea-query?/backend-mysql"]
 db-postgres = ["diesel?/postgres", "diesel?/r2d2", "sea-orm?/sqlx-postgres", "sqlx?/postgres", "sea-query-sqlx?/sqlx-postgres", "sea-query?/backend-postgres"]
 
 [dependencies]

@@ -604,12 +604,15 @@ dependencies = [
  "itoa",
  "jiff",
  "libsqlite3-sys",
+ "mysqlclient-sys",
+ "percent-encoding",
  "pq-sys",
  "r2d2",
  "serde_json",
  "sqlite-wasm-rs",
  "sqlstate",
  "time",
+ "url",
 ]
 
 [[package]]
@@ -1316,6 +1319,17 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "mysqlclient-sys"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d887805b0b6bba56a2cc859b8a0ab9c693723be1da6bdc107abd1f373d0c475"
+dependencies = [
+ "pkg-config",
+ "semver",
+ "vcpkg",
 ]
 
 [[package]]

@@ -1,15 +1,14 @@
-//! SQLx adapter for SQLite and PostgreSQL pools.
+//! SQLx adapter for SQLite, PostgreSQL and MySQL pools.
 //!
 //! The application supplies its existing SQLx pool and describes each table
 //! with a [`SqlxTable`], so no ORM is required. Requests are translated with
 //! `sea-query` from those definitions, bound as parameters, and run on a
 //! dedicated worker while the synchronous caller waits. Only the scalar types
 //! and functions implemented in the shared translator are supported; other
-//! requests return errors rather than being filtered in memory. MySQL is not
-//! supported by this adapter.
+//! requests return errors rather than being filtered in memory.
 
-#[cfg(not(any(feature = "db-sqlite", feature = "db-postgres")))]
-compile_error!("`db-sqlx` requires the `db-sqlite` and/or `db-postgres` feature");
+#[cfg(not(any(feature = "db-sqlite", feature = "db-postgres", feature = "db-mysql")))]
+compile_error!("`db-sqlx` requires a database feature: `db-sqlite`, `db-postgres` or `db-mysql`");
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,6 +25,8 @@ use rhai::{EvalAltResult, Map};
 use sea_query::Value;
 use sea_query_sqlx::SqlxValues;
 use sqlx::Row;
+#[cfg(feature = "db-mysql")]
+use sqlx::{MySql, MySqlPool};
 #[cfg(feature = "db-postgres")]
 use sqlx::{PgPool, Postgres};
 #[cfg(feature = "db-sqlite")]
@@ -48,6 +49,16 @@ pub enum SqlxPool {
     /// A PostgreSQL pool.
     #[cfg(feature = "db-postgres")]
     Postgres(PgPool),
+    /// A MySQL pool.
+    #[cfg(feature = "db-mysql")]
+    MySql(MySqlPool),
+}
+
+#[cfg(feature = "db-mysql")]
+impl From<MySqlPool> for SqlxPool {
+    fn from(pool: MySqlPool) -> Self {
+        Self::MySql(pool)
+    }
 }
 
 #[cfg(feature = "db-sqlite")]
@@ -71,6 +82,8 @@ impl SqlxPool {
             Self::Sqlite(_) => Dialect::Sqlite,
             #[cfg(feature = "db-postgres")]
             Self::Postgres(_) => Dialect::Postgres,
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(_) => Dialect::MySql,
         }
     }
 
@@ -80,6 +93,8 @@ impl SqlxPool {
             Self::Sqlite(pool) => pool.is_closed(),
             #[cfg(feature = "db-postgres")]
             Self::Postgres(pool) => pool.is_closed(),
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(pool) => pool.is_closed(),
         }
     }
 }
@@ -89,6 +104,8 @@ enum Tx {
     Sqlite(sqlx::Transaction<'static, Sqlite>),
     #[cfg(feature = "db-postgres")]
     Postgres(sqlx::Transaction<'static, Postgres>),
+    #[cfg(feature = "db-mysql")]
+    MySql(sqlx::Transaction<'static, MySql>),
 }
 
 type SharedTx = Arc<tokio::sync::Mutex<Tx>>;
@@ -194,6 +211,33 @@ fn postgres_value(
     })
 }
 
+#[cfg(feature = "db-mysql")]
+fn mysql_value(row: &sqlx::mysql::MySqlRow, name: &str, ty: &ColumnType) -> Result<Value, String> {
+    Ok(match ty {
+        ColumnType::Boolean => Value::Bool(decode(row.try_get(name), name)?),
+        ColumnType::TinyInteger => Value::TinyInt(decode(row.try_get(name), name)?),
+        ColumnType::SmallInteger => Value::SmallInt(decode(row.try_get(name), name)?),
+        ColumnType::Integer => Value::Int(decode(row.try_get(name), name)?),
+        ColumnType::BigInteger => Value::BigInt(decode(row.try_get(name), name)?),
+        ColumnType::TinyUnsigned => Value::TinyUnsigned(decode(row.try_get(name), name)?),
+        ColumnType::SmallUnsigned => Value::SmallUnsigned(decode(row.try_get(name), name)?),
+        ColumnType::Unsigned => Value::Unsigned(decode(row.try_get(name), name)?),
+        ColumnType::BigUnsigned => Value::BigUnsigned(decode(row.try_get(name), name)?),
+        ColumnType::Float => Value::Float(decode(row.try_get(name), name)?),
+        ColumnType::Double => Value::Double(decode(row.try_get(name), name)?),
+        ColumnType::Char(_) | ColumnType::String(_) | ColumnType::Text => {
+            Value::String(decode(row.try_get(name), name)?)
+        }
+        ColumnType::Date => {
+            Value::ChronoDate(decode(row.try_get::<Option<NaiveDate>, _>(name), name)?)
+        }
+        ColumnType::DateTime | ColumnType::Timestamp => {
+            Value::ChronoDateTime(decode(row.try_get::<Option<NaiveDateTime>, _>(name), name)?)
+        }
+        _ => return Err(format!("unsupported SQLx result type for field `{name}`")),
+    })
+}
+
 // Return detached Rhai maps; changing them cannot update the database.
 fn record<R>(
     row: &R,
@@ -214,7 +258,10 @@ fn record<R>(
 // Generate the executor-specific request functions for one database. The
 // SQLx executor types differ per database, so these cannot be shared.
 macro_rules! database_operations {
-    ($fetch:ident, $count:ident, $execute:ident, $pool:ty, $variant:ident, $value:ident) => {
+    (
+        $fetch:ident, $count:ident, $execute:ident, $pool:ty, $variant:ident, $value:ident,
+        $generated:expr
+    ) => {
         async fn $fetch(
             pool: &$pool,
             transaction: Option<&SharedTx>,
@@ -265,7 +312,7 @@ macro_rules! database_operations {
             pool: &$pool,
             transaction: Option<&SharedTx>,
             prepared: Prepared,
-        ) -> Result<u64, String> {
+        ) -> Result<Execution, String> {
             let Prepared { sql, values } = prepared;
             let query = sqlx::query_with(sqlx::AssertSqlSafe(sql), values);
             let result = match transaction {
@@ -280,9 +327,19 @@ macro_rules! database_operations {
                 }
             }
             .map_err(db_error)?;
-            Ok(result.rows_affected())
+            Ok(Execution {
+                affected: result.rows_affected(),
+                generated: $generated(&result),
+            })
         }
     };
+}
+
+/// The outcome of a write.
+struct Execution {
+    affected: u64,
+    /// The last generated id, where the database reports one.
+    generated: u64,
 }
 
 #[cfg(feature = "db-sqlite")]
@@ -292,7 +349,8 @@ database_operations!(
     sqlite_execute,
     SqlitePool,
     Sqlite,
-    sqlite_value
+    sqlite_value,
+    |_: &sqlx::sqlite::SqliteQueryResult| 0
 );
 #[cfg(feature = "db-postgres")]
 database_operations!(
@@ -301,7 +359,18 @@ database_operations!(
     postgres_execute,
     PgPool,
     Postgres,
-    postgres_value
+    postgres_value,
+    |_: &sqlx::postgres::PgQueryResult| 0
+);
+#[cfg(feature = "db-mysql")]
+database_operations!(
+    mysql_fetch,
+    mysql_count,
+    mysql_execute,
+    MySqlPool,
+    MySql,
+    mysql_value,
+    |result: &sqlx::mysql::MySqlQueryResult| result.last_insert_id()
 );
 
 impl Conn {
@@ -312,6 +381,8 @@ impl Conn {
             SqlxPool::Sqlite(pool) => sqlite_fetch(pool, transaction, prepared, table).await,
             #[cfg(feature = "db-postgres")]
             SqlxPool::Postgres(pool) => postgres_fetch(pool, transaction, prepared, table).await,
+            #[cfg(feature = "db-mysql")]
+            SqlxPool::MySql(pool) => mysql_fetch(pool, transaction, prepared, table).await,
         }
     }
 
@@ -322,16 +393,20 @@ impl Conn {
             SqlxPool::Sqlite(pool) => sqlite_count(pool, transaction, prepared).await,
             #[cfg(feature = "db-postgres")]
             SqlxPool::Postgres(pool) => postgres_count(pool, transaction, prepared).await,
+            #[cfg(feature = "db-mysql")]
+            SqlxPool::MySql(pool) => mysql_count(pool, transaction, prepared).await,
         }
     }
 
-    async fn execute(&self, prepared: Prepared) -> Result<u64, String> {
+    async fn execute(&self, prepared: Prepared) -> Result<Execution, String> {
         let transaction = self.transaction.as_ref();
         match &self.pool {
             #[cfg(feature = "db-sqlite")]
             SqlxPool::Sqlite(pool) => sqlite_execute(pool, transaction, prepared).await,
             #[cfg(feature = "db-postgres")]
             SqlxPool::Postgres(pool) => postgres_execute(pool, transaction, prepared).await,
+            #[cfg(feature = "db-mysql")]
+            SqlxPool::MySql(pool) => mysql_execute(pool, transaction, prepared).await,
         }
     }
 }
@@ -369,8 +444,23 @@ fn plan_query(table: &Arc<SqlxTable>, conn: Conn, plan: Plan) -> Result<Query, S
                     .ok_or_else(|| "inserted record could not be read".to_owned())?;
                 Ok(JobOutput::Mutation(MutationResult::Record(record)))
             }
+            Outcome::InsertedReadback(readback) => {
+                let dialect = conn.pool.dialect();
+                let generated = conn.execute(prepared).await?.generated;
+                let (sql, values) = readback.select(&table, generated)?.build(dialect)?;
+                let prepared = Prepared {
+                    sql,
+                    values: SqlxValues(values),
+                };
+                let record = conn
+                    .fetch(prepared, &table)
+                    .await?
+                    .pop()
+                    .ok_or_else(|| "inserted record could not be read".to_owned())?;
+                Ok(JobOutput::Mutation(MutationResult::Record(record)))
+            }
             Outcome::Affected => {
-                let count = conn.execute(prepared).await?;
+                let count = conn.execute(prepared).await?.affected;
                 Ok(JobOutput::Mutation(MutationResult::Count(count)))
             }
         }
@@ -547,6 +637,8 @@ impl SqlxBackend {
                 SqlxPool::Sqlite(pool) => pool.begin().await.map(Tx::Sqlite),
                 #[cfg(feature = "db-postgres")]
                 SqlxPool::Postgres(pool) => pool.begin().await.map(Tx::Postgres),
+                #[cfg(feature = "db-mysql")]
+                SqlxPool::MySql(pool) => pool.begin().await.map(Tx::MySql),
             };
             transaction
                 .map(JobOutput::Transaction)
@@ -600,6 +692,10 @@ impl SqlxBackend {
                 (Tx::Postgres(tx), true) => tx.commit().await,
                 #[cfg(feature = "db-postgres")]
                 (Tx::Postgres(tx), false) => tx.rollback().await,
+                #[cfg(feature = "db-mysql")]
+                (Tx::MySql(tx), true) => tx.commit().await,
+                #[cfg(feature = "db-mysql")]
+                (Tx::MySql(tx), false) => tx.rollback().await,
             };
             finished.map(|()| JobOutput::Unit).map_err(|error| {
                 if commit {

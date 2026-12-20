@@ -2,6 +2,8 @@
 //! reuse the scripts and assertions of the SeaORM tests unchanged.
 
 use rhai_db_interop::sqlx::{SqlxBackend, SqlxPool};
+#[cfg(feature = "db-mysql")]
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 #[cfg(feature = "db-postgres")]
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 #[cfg(feature = "db-sqlite")]
@@ -13,6 +15,8 @@ pub enum DatabaseConnection {
     Sqlite(sqlx::SqlitePool),
     #[cfg(feature = "db-postgres")]
     Postgres(sqlx::PgPool),
+    #[cfg(feature = "db-mysql")]
+    MySql(sqlx::MySqlPool),
 }
 
 #[derive(Debug)]
@@ -99,6 +103,17 @@ impl Database {
                 .await
                 .map(DatabaseConnection::Postgres);
         }
+        #[cfg(feature = "db-mysql")]
+        if options.url.starts_with("mysql") {
+            let mut connect: MySqlConnectOptions = options.url.parse()?;
+            if let Some(schema) = &options.schema {
+                connect = connect.database(schema);
+            }
+            return MySqlPoolOptions::new()
+                .connect_with(connect)
+                .await
+                .map(DatabaseConnection::MySql);
+        }
         #[cfg(feature = "db-sqlite")]
         {
             SqlitePoolOptions::new()
@@ -130,6 +145,11 @@ impl DatabaseConnection {
                 .execute(pool)
                 .await
                 .map(|result| ExecResult(result.rows_affected())),
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(pool) => sqlx::raw_sql(sql)
+                .execute(pool)
+                .await
+                .map(|result| ExecResult(result.rows_affected())),
         }
     }
 
@@ -139,6 +159,8 @@ impl DatabaseConnection {
             Self::Sqlite(_) => DatabaseBackend::Sqlite,
             #[cfg(feature = "db-postgres")]
             Self::Postgres(_) => DatabaseBackend::Postgres,
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(_) => DatabaseBackend::MySql,
         }
     }
 
@@ -148,6 +170,8 @@ impl DatabaseConnection {
             Self::Sqlite(pool) => pool.close().await,
             #[cfg(feature = "db-postgres")]
             Self::Postgres(pool) => pool.close().await,
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(pool) => pool.close().await,
         }
         Ok(())
     }
@@ -187,6 +211,8 @@ impl From<DatabaseConnection> for SqlxPool {
             DatabaseConnection::Sqlite(pool) => pool.into(),
             #[cfg(feature = "db-postgres")]
             DatabaseConnection::Postgres(pool) => pool.into(),
+            #[cfg(feature = "db-mysql")]
+            DatabaseConnection::MySql(pool) => pool.into(),
         }
     }
 }

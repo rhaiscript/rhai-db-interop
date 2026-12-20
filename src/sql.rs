@@ -58,6 +58,29 @@ pub(crate) fn common_type(column: &ColumnType) -> FieldType {
 
 // Infer a native type from a field, including one nested in COALESCE. This
 // supplies parameter and typed-NULL hints without evaluating the SQL expression.
+// Whether an arithmetic operand is certainly an integer. MySQL's `/` is
+// decimal division, so integers use `DIV` to truncate like the other databases.
+fn is_integer(cols: &dyn Columns, condition: &Condition) -> bool {
+    match condition {
+        Condition::Value(value) => value.is_int(),
+        Condition::Field(name) => cols
+            .column_type(name)
+            .is_ok_and(|ty| common_type(&ty) == FieldType::Integer),
+        Condition::Binary { op, left, right } => {
+            matches!(
+                op,
+                Operator::Add
+                    | Operator::Subtract
+                    | Operator::Multiply
+                    | Operator::Divide
+                    | Operator::Remainder
+            ) && is_integer(cols, left)
+                && is_integer(cols, right)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn field_type(
     cols: &dyn Columns,
     condition: &Condition,
@@ -294,6 +317,7 @@ pub(crate) fn expression(
             ) {
                 validate_numeric(cols, left)?;
                 validate_numeric(cols, right)?;
+                let (left_condition, right_condition) = (&**left, &**right);
                 let left_hint = field_type(cols, right)?;
                 let right_hint = field_type(cols, left)?;
                 let left_null_type = if matches!(&**left, Condition::Value(value) if value.is_unit())
@@ -308,8 +332,15 @@ pub(crate) fn expression(
                 } else {
                     None
                 };
+                let integer_division = dialect == Dialect::MySql
+                    && *op == Operator::Divide
+                    && is_integer(cols, left_condition)
+                    && is_integer(cols, right_condition);
                 let left = expression(cols, left, left_null_type, dialect, timezone)?;
                 let right = expression(cols, right, right_null_type, dialect, timezone)?;
+                if integer_division {
+                    return Ok(left.binary(BinOper::Custom("DIV"), right));
+                }
                 return Ok(match op {
                     Operator::Add => left.binary(BinOper::Add, right),
                     Operator::Subtract => left.binary(BinOper::Sub, right),
@@ -377,7 +408,7 @@ pub(crate) fn expression(
                             .arg(timestamp);
                         Ok(Expr::from(utc).cast_as(Alias::new("date")))
                     }
-                    _ => Err("current date is unsupported by this database".into()),
+                    Dialect::MySql => Ok(Expr::cust("UTC_DATE()")),
                 }
             }
             Function::CurrentDateTime => {
@@ -400,7 +431,7 @@ pub(crate) fn expression(
                                 .into())
                         }
                     }
-                    _ => Err("current timestamp is unsupported by this database".into()),
+                    Dialect::MySql => Ok(Expr::cust("UTC_TIMESTAMP(6)")),
                 }
             }
             Function::ParseDate => {
@@ -486,7 +517,8 @@ pub(crate) fn expression(
                             .binary(BinOper::Sub, julian(right))
                             .cast_as(Alias::new("bigint")))
                     }
-                    _ => Err("date difference is unsupported by this database".into()),
+                    Dialect::MySql => Ok(Expr::cust_with_exprs("DATEDIFF(?, ?)", [left, right])
+                        .cast_as(Alias::new("SIGNED"))),
                 }
             }
             Function::DateAdd(unit) | Function::DateSubtract(unit) => {
@@ -539,7 +571,7 @@ pub(crate) fn expression(
                         })
                     }
                     Dialect::Sqlite => Ok(sqlite_date_add(date, amount, *unit, subtract)),
-                    _ => Err("date arithmetic is unsupported by this database".into()),
+                    Dialect::MySql => Ok(mysql_date_add(date, amount, *unit, subtract)),
                 }
             }
             Function::DatePart(unit) => {
@@ -590,7 +622,7 @@ pub(crate) fn expression(
                     Dialect::Postgres => Func::cust(Alias::new("date_part"))
                         .arg(Expr::val(part))
                         .arg(argument),
-                    _ => return Err("date parts are unsupported by this database".into()),
+                    Dialect::MySql => Func::cust(Alias::new(part)).arg(argument),
                 };
                 let part = Expr::from(call);
                 let part = if dialect == Dialect::Postgres && *unit == DateUnit::Second {
@@ -598,7 +630,11 @@ pub(crate) fn expression(
                 } else {
                     part
                 };
-                Ok(part.cast_as(Alias::new("bigint")))
+                Ok(part.cast_as(Alias::new(if dialect == Dialect::MySql {
+                    "SIGNED"
+                } else {
+                    "bigint"
+                })))
             }
             Function::DateTruncate => {
                 let [date, unit] = arguments.as_slice() else {
@@ -667,7 +703,24 @@ pub(crate) fn expression(
                             truncated
                         })
                     }
-                    _ => Err("date truncation is unsupported by this database".into()),
+                    Dialect::MySql => {
+                        let format = match unit.as_str() {
+                            "year" => "%Y-01-01 00:00:00",
+                            "month" => "%Y-%m-01 00:00:00",
+                            "day" => "%Y-%m-%d 00:00:00",
+                            "hour" => "%Y-%m-%d %H:00:00",
+                            "minute" => "%Y-%m-%d %H:%i:00",
+                            _ => "%Y-%m-%d %H:%i:%S",
+                        };
+                        let truncated = Func::cust(Alias::new("DATE_FORMAT"))
+                            .arg(date)
+                            .arg(Expr::val(format));
+                        Ok(Expr::from(truncated).cast_as(Alias::new(if is_date {
+                            "DATE"
+                        } else {
+                            "DATETIME(6)"
+                        })))
+                    }
                 }
             }
             Function::DateFormat => {
@@ -714,7 +767,10 @@ pub(crate) fn expression(
                             .arg(Expr::val(postgres_format))
                             .into())
                     }
-                    _ => Err("date formatting is unsupported by this database".into()),
+                    Dialect::MySql => Ok(Func::cust(Alias::new("DATE_FORMAT"))
+                        .arg(date)
+                        .arg(Expr::val(mysql_date_format(&format, is_datetime)?))
+                        .into()),
                 }
             }
             Function::Contains | Function::StartsWith | Function::EndsWith | Function::Like => {
@@ -859,6 +915,12 @@ pub(crate) fn expression(
                 {
                     value = value.cast_as(Alias::new("numeric"));
                 }
+                // MySQL rounds a binary float to its nearest binary neighbour
+                // (2.45 becomes 2.4); decimal arithmetic rounds half away from zero.
+                let mysql_round = *function == Function::Round && dialect == Dialect::MySql;
+                if mysql_round {
+                    value = value.cast_as(Alias::new("DECIMAL(65,30)"));
+                }
                 let mut call = Func::cust(Alias::new(name)).arg(value);
                 if let Some(precision) = arguments.get(1) {
                     validate_integer(cols, precision)?;
@@ -867,6 +929,9 @@ pub(crate) fn expression(
                         precision = precision.cast_as(Alias::new("integer"));
                     }
                     call = call.arg(precision);
+                }
+                if mysql_round {
+                    return Ok(Expr::from(call).cast_as(Alias::new("DOUBLE")));
                 }
                 Ok(call.into())
             }
@@ -981,9 +1046,15 @@ pub(crate) fn calendar_date_difference(
             Dialect::Postgres => Func::cust(Alias::new("date_part"))
                 .arg(Expr::val(name))
                 .arg(date.cast_as(Alias::new("timestamp"))),
-            _ => return Err("calendar difference is unsupported by this database".into()),
+            Dialect::MySql => Func::cust(Alias::new(name)).arg(date),
         };
-        Ok(Expr::from(value).cast_as(Alias::new("integer")))
+        Ok(
+            Expr::from(value).cast_as(Alias::new(if dialect == Dialect::MySql {
+                "SIGNED"
+            } else {
+                "integer"
+            })),
+        )
     };
     let years = part(late.clone(), "year", "%Y")?
         .binary(BinOper::Sub, part(early.clone(), "year", "%Y")?)
@@ -1012,7 +1083,9 @@ pub(crate) fn calendar_date_difference(
                 .clone()
                 .binary(BinOper::Mul, Expr::cust("INTERVAL '1 month'")),
         ),
-        _ => return Err("calendar difference is unsupported by this database".into()),
+        Dialect::MySql => {
+            Expr::cust_with_exprs("DATE_ADD(?, INTERVAL ? MONTH)", [early, months.clone()])
+        }
     };
     let completed: Expr = Expr::case(
         candidate.gt(late),
@@ -1024,7 +1097,12 @@ pub(crate) fn calendar_date_difference(
         .finally(Expr::val(0).binary(BinOper::Sub, completed))
         .into();
     let result = if unit == DateUnit::Year {
-        signed.binary(BinOper::Div, Expr::val(12))
+        let divide = if dialect == Dialect::MySql {
+            BinOper::Custom("DIV")
+        } else {
+            BinOper::Div
+        };
+        signed.binary(divide, Expr::val(12))
     } else {
         signed
     };
@@ -1069,7 +1147,7 @@ pub(crate) fn calendar_timestamp_difference(
                     Ok(value)
                 }
             }
-            _ => Err("timestamp calendar difference is unsupported by this database".into()),
+            Dialect::MySql => Ok(value),
         }
     };
     let inputs = SqlQuery::select()
@@ -1164,7 +1242,12 @@ pub(crate) fn timestamp_difference(
                     .cast_as(Alias::new("bigint")),
             )
         }
-        _ => Err("timestamp difference is unsupported by this database".into()),
+        Dialect::MySql => {
+            let microseconds =
+                Expr::cust_with_exprs("TIMESTAMPDIFF(MICROSECOND, ?, ?)", [right, left]);
+            // DIV truncates toward zero, matching the other dialects.
+            Ok(microseconds.binary(BinOper::Custom("DIV"), Expr::val(divisor * 1_000_000)))
+        }
     }
 }
 
@@ -1262,7 +1345,7 @@ pub(crate) fn timestamp_add(
                 shifted
             })
         }
-        _ => Err("timestamp arithmetic is unsupported by this database".into()),
+        Dialect::MySql => Ok(mysql_date_add(date, amount, unit, subtract)),
     }
 }
 
@@ -1421,6 +1504,48 @@ pub(crate) fn sqlite_timestamp_key(value: Expr) -> Expr {
         .from_subquery(input, Alias::new("timestamp_key_input"))
         .to_owned()
         .into()
+}
+
+pub(crate) fn mysql_date_add(date: Expr, amount: Expr, unit: DateUnit, subtract: bool) -> Expr {
+    let unit = match unit {
+        DateUnit::Year => "YEAR",
+        DateUnit::Month => "MONTH",
+        DateUnit::Day => "DAY",
+        DateUnit::Hour => "HOUR",
+        DateUnit::Minute => "MINUTE",
+        DateUnit::Second => "SECOND",
+    };
+    let function = if subtract { "DATE_SUB" } else { "DATE_ADD" };
+    Expr::cust_with_exprs(
+        format!("{function}(?, INTERVAL ? {unit})"),
+        [date, amount],
+    )
+}
+
+pub(crate) fn mysql_date_format(format: &str, is_datetime: bool) -> Result<String, String> {
+    let mut result = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            if ch.is_control() {
+                return Err("date format contains an unsupported literal character".into());
+            }
+            result.push(ch);
+            continue;
+        }
+        let token = chars.next().ok_or("incomplete date format directive")?;
+        result.push_str(match token {
+            '%' => "%%",
+            'Y' => "%Y",
+            'm' => "%m",
+            'd' => "%d",
+            'H' if is_datetime => "%H",
+            'M' if is_datetime => "%i",
+            'S' if is_datetime => "%S",
+            _ => return Err(format!("unsupported date format directive `%{token}`")),
+        });
+    }
+    Ok(result)
 }
 
 pub(crate) fn postgres_date_format(format: &str, is_datetime: bool) -> Result<String, String> {
