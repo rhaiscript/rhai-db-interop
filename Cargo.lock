@@ -1439,6 +1439,9 @@ dependencies = [
  "chrono-tz",
  "rhai",
  "sea-orm",
+ "sea-query",
+ "sea-query-sqlx",
+ "sqlx",
  "tempfile",
  "tokio",
 ]

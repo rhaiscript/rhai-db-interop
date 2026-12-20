@@ -5,7 +5,10 @@
 The default `db` feature exposes backend-neutral reads and mutations.
 An application implements `db::Backend`, registers model metadata and field types locally, and
 provides the backend through `db::register` on a Rhai engine. The optional
-`db-sea-orm` feature provides a SeaORM 2.x adapter.
+`db-sea-orm` feature provides a SeaORM 2.x adapter, and `db-sqlx` provides a
+SQLx adapter using registered `SqlxTable` definitions. Enable `db-sqlite`
+and/or `db-postgres` to select the database drivers (at least one is required
+for either adapter).
 
 ```rhai
 @users[42].email
@@ -245,12 +248,12 @@ and `src/db/database.generated`. Use the graph-based version of
 
 ## Testing
 
-Run `cargo test --features db-sea-orm --test db` for the mock and SQLite
+Run `cargo test --features db-sea-orm,db-sqlite,db-postgres --test db` for the mock and SQLite
 tests. For PostgreSQL, set `RHAI_TEST_POSTGRES_URL` to a dedicated test
 database with permission to create schemas, then run:
 
 ```text
-cargo test --features db-sea-orm --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
 ```
 
 Each PostgreSQL test creates and removes a unique schema; interrupted tests

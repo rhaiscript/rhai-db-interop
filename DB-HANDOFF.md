@@ -6,7 +6,7 @@ tests, and future implementation now belong in `rhai-db-interop`. This crate
 registers directly on a Rhai engine and has no `rhai-console` dependency.
 Console-specific script tests were converted to engine script tests; actual
 console/REPL integration remains unverified. The generator remains in Rhai.
-Console integration is optional advanced work in Phase 6, not a Phase 3
+Console integration is optional work in Phase 7, not a Phase 3
 completion requirement.
 The branch's original console integration and tests are preserved for reference
 in `migration/rhai-console-integration.patch`, based on `rhai-console` commit
@@ -78,8 +78,8 @@ while keeping the entire DSL as the design target:
 5. Expand the shared representation, grammar, and SeaORM adapter together for
    ordering, offset, first/last, count, exists/!exists, and
    date/time. Then add writes and safeguards, followed by transactions.
-   Console integration, relations (`with`), and lazy relations are later
-   advanced work (Phase 6). Validate each capability end to end; a mock
+   Relations (`with`) and lazy relations are later advanced work (Phase 6);
+   console integration is Phase 7. Validate each capability end to end; a mock
    implementation alone does not complete a feature.
 6. Implement Diesel and SQLx independently in their combined slice, then REST
    independently. Test actual backend guarantees and report unsupported
@@ -95,12 +95,15 @@ handoff with progress and newly agreed decisions after each slice.
 - The Rhai syntax generator is complete. Do not silently change intended
   syntax to accommodate a generator limitation; report a design issue if the
   existing APIs cannot support the intended semantics.
-- In this crate, the default `db` feature implements backend-neutral
+- This crate always provides the backend-neutral contract (no `db` feature):
   reads, mutations, and expression translation, tested with a mock backend:
   `src/db/database.ungram`, `src/db/database.generated`, `src/db/mod.rs`,
   `src/db/expression.rs`, tests under `tests/db`, and registration through
   `db::register` on a Rhai engine.
-- The optional `db-sea-orm` feature provides a SeaORM 2.x adapter with an
+- Features are `db-sea-orm`, `db-sqlx` (adapters), and `db-sqlite`,
+  `db-postgres` (drivers). An adapter without a driver is a `compile_error!`.
+  Shared SQL translation lives in `src/db/sql.rs`.
+- The `db-sea-orm` feature provides a SeaORM 2.x adapter with an
   application-supplied pool, registered entities, a dedicated worker, typed
   result shapes, and a configurable array cap (default 100). Real SQLite and
   PostgreSQL tests cover core reads and writes. SQLite tests also cover scripts,
@@ -143,8 +146,8 @@ handoff with progress and newly agreed decisions after each slice.
   rejected; explicit offsets take precedence. `@m describe` prints registered
   metadata without fetching records. SeaORM provides manual and block
   transactions with explicit per-host sessions; console exit integration,
-  DB completion/help, and interactive confirmation are optional Phase 6 work
-  (as are `with` relations and lazy relations). Opt-in read-only
+  DB completion/help, and interactive confirmation are optional Phase 7 work
+  (`with` and lazy relations are Phase 6). Opt-in read-only
   registration rejects writes through that registration.
   An optional backend wrapper provides a host-supplied mutation policy. Real
   database tests do not establish interactive REPL behavior.
@@ -528,10 +531,10 @@ features or a frozen API:
   and entity types are incompatible with 2.x, so do not bake SeaORM 2.x types
   into the backend-neutral contract or preclude a separate 1.x integration.
 - Name adapter feature flags with the `db-` prefix, starting with
-  `db-sea-orm`; keep the backend-neutral base feature as `db`.
+  `db-sea-orm`; the backend-neutral base is always built (no `db` feature).
 - The historical console integration proposed `Console::with_db(backend)`
   through a generic engine-configuration hook. Any future integration is
-  optional Phase 6 work in the host, not a dependency of this crate.
+  optional Phase 7 work in the host, not a dependency of this crate.
 
 ## Remaining gaps (as of this handoff)
 
@@ -598,8 +601,8 @@ the write-safety gaps have been addressed and verified. In particular:
 - Exercise concurrent atomic updates, post-write failures and unknown outcomes,
   constraint failures, and—once implemented—rollback and session cleanup.
   Test PostgreSQL and SQLite engine/script paths; SQLite-only success does not
-  establish PostgreSQL write semantics. Actual REPL paths and MySQL are
-  deferred to Phase 6.
+  establish PostgreSQL write semantics. Actual REPL paths (Phase 7) and MySQL
+  (Phase 6) are deferred.
 
 Phase 3 (SeaORM vertical slice) still to do:
 
@@ -620,25 +623,25 @@ Phase 3 (SeaORM vertical slice) still to do:
    SeaORM uses entity definitions, not the live schema, and leaves uncertain
    insert requirements unknown. Hosts can enumerate SeaORM's registered
    models with `Backend::model_names` and retrieve fields with `model`.
-   Console completion, help, and formatting are deferred to Phase 6.
+   Console completion, help, and formatting are deferred to Phase 7.
 3. Backend-neutral `register_read_only`
    and `register_read_only_with_limit` reject writes through that registration;
    `guard_mutations` also supports host-supplied policies. Default registration
    preserves existing write behavior. Interactive confirmation is optional
-   host integration in Phase 6.
+   host integration in Phase 7.
 4. Verify matched-row update counts per adapter. SeaORM tests cover matched
    no-op and unmatched updates on PostgreSQL and SQLite.
 5. SeaORM block and session-scoped `@>` transactions are implemented and
    tested on SQLite. PostgreSQL coverage was added but not run here. Hosts
    that exit without destructors must explicitly call
    `session.rollback_if_open()` before terminating; actual console exit-path
-   integration belongs to Phase 6.
+   integration belongs to Phase 7.
 6. Async-hosted, current-thread and pool-shutdown tests pass in the latest
    SQLite test run; rerun them after further worker or connection changes.
 7. Cross-check the contract against representative Diesel, SQLx, and REST
    cases before freezing it.
-8. Console integration, relations (`with`), and lazy relations are Phase 6
-   (Advanced features), not Phase 3 completion requirements.
+8. Relations (`with`) and lazy relations are Phase 6 (Advanced features) and
+   console integration is Phase 7; neither is a Phase 3 requirement.
 
 Phase 2 progress and remaining checks:
 
@@ -682,10 +685,12 @@ Phase 2 progress and remaining checks:
   URL through `RHAI_TEST_POSTGRES_URL` without committing credentials, then run:
 
   ```powershell
-  cargo test --features db-sea-orm --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+  cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
   ```
 
-  Representative non-SeaORM adapters remain unverified.
+  Representative non-SeaORM adapters remain unverified. The SQLx equivalents
+  use `--features db-sqlx,db-sqlite,db-postgres` and the same skips; they have
+  never been run against a real PostgreSQL server.
 
   CI runs the SQLite and PostgreSQL database tests with PostgreSQL 18, excluding
   the separate shared-pool regression and its direct SeaORM control.
@@ -739,7 +744,7 @@ REST cases before considering the shared interface settled.
 - Test invalid ISO values, offsets, DST boundaries, month-end clamping,
   formatting, and unsupported functions against real backends.
 - `Backend::model_names` and `model` provide locally registered metadata for
-  hosts. Console completion, help, and output formatting are Phase 6.
+  hosts. Console completion, help, and output formatting are Phase 7.
 
 ### Writes and host safeguards
 
@@ -748,7 +753,7 @@ REST cases before considering the shared interface settled.
   `()` is explicit null.
 - Inserts return stored records; updates and deletes return counts. Returned
   maps do not save themselves.
-- Read-only registration is implemented; interactive confirmation is Phase 6.
+- Read-only registration is implemented; interactive confirmation is Phase 7.
 - Validate complete commands and collisions before mutation. Verify matched-row
   counts per adapter.
 - Done: `@users describe` prints visible registered metadata via Rhai's print
@@ -765,14 +770,14 @@ worker runs different sessions concurrently so a session waiting on the pool
 cannot prevent another from committing. Commit failure can leave an unknown
 outcome. SQLite tests cover cross-evaluation commits, rollback, block errors,
 session termination and pool contention; PostgreSQL execution remains to be
-verified. Console exit paths belong to Phase 6. Hosts must explicitly roll back
+verified. Console exit paths belong to Phase 7. Hosts must explicitly roll back
 before process exit, which bypasses destructors. `rollback_if_open()` provides
 an idempotent host-side manual-transaction cleanup operation; it rejects a
 running block transaction.
 
 ## Phase 4 — Moved
 
-The former console-integration phase is now optional advanced work in Phase 6.
+All console-integration work (formerly this phase) is consolidated in Phase 7.
 Phase numbering is retained to keep historical references unambiguous.
 
 ## Phase 5 — Diesel, SQLx, and REST
@@ -782,10 +787,22 @@ representation. Implement Diesel and SQLx together; implement REST separately.
 Exercise equivalent reads, writes, type conversions, and transaction
 guarantees with real databases.
 
+- **Status:** SQLx is implemented (`db-sqlx`, `src/db/sqlx.rs`) for SQLite and
+  PostgreSQL pools; Diesel and REST remain. SQL translation (expressions,
+  functions, date/time, value conversion) was moved from `sea_orm.rs` into the
+  shared `src/db/sql.rs` (`sea-query` based, compiled with either adapter), which both
+  adapters use. The SQLx worker/session/transaction code is adapted from, not
+  shared with, the SeaORM adapter; unify it later if desired. Tables are
+  registered with `SqlxTable` (name, `ColumnType`s, flags, key). Inserts use
+  `RETURNING`. MySQL is unsupported. SQLite tests (ported 1:1 from SeaORM,
+  including cross-backend scenarios) pass locally. The SQLx PostgreSQL tests
+  (`tests/db/sqlx_cross.rs`, ignored, need `RHAI_TEST_POSTGRES_URL`) are wired
+  into CI and compile, but have never been run; PostgreSQL decoding for SQLx
+  is unverified.
 - **Diesel:** Use Diesel's native stack; do not require SeaORM or sea-query.
 - **SQLx:** Support direct DB access without requiring an ORM. Evaluate SQLx
   `QueryBuilder` versus optional `sea-query` for dynamic SQL generation before
-  choosing. Handle dialects, registered identifiers, types, and bound
+  choosing (chosen: `sea-query` with `sea-query-sqlx`). Handle dialects, registered identifiers, types, and bound
   parameters safely. Do not promise ORM hooks.
 - **REST:** Use configured per-model routes and filter mappings; do not assume
   arbitrary JSON APIs offer database-like queries.
@@ -803,22 +820,6 @@ blindly retried.
 
 Independent of Phases 3–5 once the SeaORM slice is stable; adapters that lack
 support simply reject the syntax.
-
-### Optional console integration
-
-Integrate with a console host without making this crate depend on it. Add
-model/field completion, help, output formatting, interactive confirmation, and
-host read-only controls. Script semantics must be consistent between REPL and
-embedded use. Test complete lookup, preview, update, insert, and rollback
-workflows through scripts **and actual REPL use**; compare ergonomics with
-Rails console. Include backend failures, unsupported operations, and explicit
-transaction cleanup on exit paths that bypass destructors.
-
-Keep the existing host integration surface usable independently: engine
-registration, `model_names`/`model` metadata, Rhai's print handler, mutation
-guards and read-only registration, and isolated SeaORM sessions with explicit
-`rollback_if_open` cleanup. A SQLite integration test exercises these hooks
-together across evaluations, but does not establish actual console behavior.
 
 ### MySQL integration
 
@@ -853,6 +854,34 @@ rows instead. Existing MySQL SQL generation is not execution validation.
 Described in "Lazy composition" above (`@@`, `@(q)`): an immutable, read-only,
 parameter-capturing selection. Depends on the `with`/selection design being
 settled so deferred queries can carry the same clauses.
+
+## Phase 7 — Console integration (single console phase)
+
+All console-host work lives here; it is optional and independent of Phases 3–6.
+The crate stays free of a console dependency.
+
+Integrate with a console host without making this crate depend on it. Add
+model/field completion, help, output formatting, interactive confirmation, and
+host read-only controls. Script semantics must be consistent between REPL and
+embedded use. Test complete lookup, preview, update, insert, and rollback
+workflows through scripts **and actual REPL use**; compare ergonomics with
+Rails console. Include backend failures, unsupported operations, and explicit
+transaction cleanup on exit paths that bypass destructors.
+
+Keep the existing host integration surface usable independently: engine
+registration, `model_names`/`model` metadata, Rhai's print handler, mutation
+guards and read-only registration, and isolated SeaORM sessions with explicit
+`rollback_if_open` cleanup. A SQLite integration test exercises these hooks
+together across evaluations, but does not establish actual console behavior.
+
+Host helpers in `db::console` (backend-neutral, no console dependency, tested
+with the mock backend only): `ReadOnlyMode` + `read_only` (a runtime-toggled
+alternative to static `register_read_only`), `confirm_mutations` with
+`describe_mutation`/`is_broad_mutation` (the host supplies the prompt),
+`complete_models` (via `model_names`) / `complete_fields`, and
+`format_result`/`format_records` (tables; `()` shown as `NULL`). Still not done:
+actual REPL wiring, REPL testing, backend-failure and rollback workflow tests
+through a console, and the Rails-console ergonomics comparison.
 
 ## Deferred and open
 
@@ -913,6 +942,24 @@ numeric test also passed with `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS`;
 the default build verified the missing-function errors instead. PostgreSQL and
 MySQL SQL generation was tested, but not execution against those databases.
 
+The Phase 5 (SQLx) work was validated locally (SQLite only; nothing committed):
+
+```sh
+cargo test --test db                                          # 34 passed
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db  # 75 passed, 14 ignored
+cargo test --features db-sqlx,db-sqlite,db-postgres --test db     # 75 passed, 14 ignored
+cargo test --features db-sqlx,db-sqlite --test db                 # 66 passed
+cargo clippy --features db-sqlx,db-sqlite,db-postgres --tests -- -D warnings
+cargo fmt --all -- --check
+```
+
+SQLx tests mirror SeaORM's (`tests/db/sqlx.rs`, `sqlx_cross.rs`, with
+SeaORM-shaped shims in `sqlx_compat.rs`/`sqlx_entities.rs`). Intentional
+difference: SQLx inserts use `RETURNING`, so a post-insert trigger cannot cause
+the "inserted record could not be read" error. PostgreSQL tests are compiled
+only. `secret_scanning`, dependency advisory checks for `sqlx`/`sea-query-sqlx`
+and Diesel/REST remain outstanding.
+
 The ordering-direction change passed 43 SeaORM/SQLite DB tests, 23
 backend-neutral DB tests, targeted clippy, formatting and generator `--check`.
 
@@ -923,17 +970,17 @@ following checks passed:
 
 ```powershell
 rhai-syntax-gen --grammar src\db\database.ungram --output src\db\database.generated --check
-cargo test --features db-sea-orm --test db --locked --offline -j 2
-cargo test --features db --test db --locked --offline -j 2
-cargo clippy --features db-sea-orm --test db --locked --offline -j 2 -- -D warnings
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2
+cargo test --test db --locked --offline -j 2
+cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2 -- -D warnings
 cargo fmt --all -- --check
 ```
 
 ```powershell
 rhai-syntax-gen --grammar src\db\database.ungram --output src\db\database.generated --check
-cargo test --features db --tests --locked --offline
 cargo test --tests --locked --offline
-cargo clippy --features db --tests --locked --offline -- -D warnings
+cargo test --tests --locked --offline
+cargo clippy --tests --locked --offline -- -D warnings
 cargo fmt --all -- --check
 ```
 
@@ -941,8 +988,8 @@ The standalone-filter safety changes passed 40 SeaORM/SQLite DB tests and
 targeted clippy:
 
 ```powershell
-cargo test --features db-sea-orm --test db --locked --offline -j 2
-cargo clippy --features db-sea-orm --test db --locked --offline -j 2 -- -D warnings
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2
+cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2 -- -D warnings
 cargo fmt --all
 ```
 
@@ -950,9 +997,9 @@ The preceding Phase 2 work was validated with the following commands (38
 SeaORM/SQLite DB tests passed; the backend-neutral run had 22 tests):
 
 ```powershell
-cargo test --features db-sea-orm --test db --locked --offline -j 2
-cargo clippy --features db-sea-orm --test db --locked --offline -j 2 -- -D warnings
-cargo test --features db --test db --locked --offline -j 2
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2
+cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2 -- -D warnings
+cargo test --test db --locked --offline -j 2
 cargo fmt --all
 rhai-syntax-gen --grammar src\db\database.ungram --output src\db\database.generated --check
 ```
