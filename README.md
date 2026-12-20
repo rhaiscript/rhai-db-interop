@@ -6,7 +6,9 @@ The default `db` feature exposes backend-neutral reads and mutations.
 An application implements `db::Backend`, registers model metadata and field types locally, and
 provides the backend through `db::register` on a Rhai engine. The optional
 `db-sea-orm` feature provides a SeaORM 2.x adapter, and `db-sqlx` provides a
-SQLx adapter using registered `SqlxTable` definitions. Enable `db-sqlite`
+SQLx adapter using registered `SqlxTable` definitions. `db-diesel` provides a
+synchronous Diesel adapter over an r2d2 pool using `DieselTable` definitions
+(it uses `sea-query` internally to build SQL). Enable `db-sqlite`
 and/or `db-postgres` to select the database drivers (at least one is required
 for either adapter).
 

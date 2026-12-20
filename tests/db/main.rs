@@ -1,5 +1,13 @@
 #[cfg(feature = "db-sea-orm")]
 mod cross_backend;
+#[cfg(all(feature = "db-diesel", feature = "db-sqlite"))]
+mod diesel;
+#[cfg(all(feature = "db-diesel", feature = "db-sqlite"))]
+mod diesel_compat;
+#[cfg(all(feature = "db-diesel", feature = "db-sqlite", feature = "db-postgres"))]
+mod diesel_cross;
+#[cfg(all(feature = "db-diesel", feature = "db-sqlite", feature = "db-postgres"))]
+mod diesel_entities;
 mod mock;
 #[cfg(feature = "db-sea-orm")]
 mod sea_orm;

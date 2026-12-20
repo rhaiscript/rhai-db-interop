@@ -74,6 +74,9 @@ jobs:
       - run: cargo test --locked --features db-sea-orm,db-sqlite,db-postgres --test db -- --include-ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
       # SQLx PostgreSQL tests are compiled here but unverified until CI first runs them.
       - run: cargo test --locked --features db-sqlx,db-sqlite,db-postgres --test db -- --include-ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+      # Diesel PostgreSQL tests are compiled here but unverified until CI first runs them.
+      - run: cargo test --locked --features db-diesel,db-sqlite,db-postgres --test db -- --include-ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+      - run: cargo clippy --locked --features db-diesel,db-sqlite,db-postgres --lib --test db -- -D warnings
       - run: cargo clippy --locked --features db-sea-orm,db-sqlite,db-postgres --lib --test db -- -D warnings
       - run: cargo clippy --locked --features db-sqlx,db-sqlite,db-postgres --lib --test db -- -D warnings
 

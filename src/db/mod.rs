@@ -14,10 +14,14 @@ use std::sync::Arc;
 use rhai::{Dynamic, Engine, EvalAltResult, Map, ParseError};
 
 pub mod console;
+#[cfg(feature = "db-diesel")]
+pub mod diesel;
 mod expression;
+#[cfg(any(feature = "db-sqlx", feature = "db-diesel"))]
+mod plan;
 #[cfg(feature = "db-sea-orm")]
 pub mod sea_orm;
-#[cfg(any(feature = "db-sea-orm", feature = "db-sqlx"))]
+#[cfg(any(feature = "db-sea-orm", feature = "db-sqlx", feature = "db-diesel"))]
 #[allow(clippy::too_many_arguments)]
 mod sql;
 #[cfg(feature = "db-sqlx")]
