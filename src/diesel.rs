@@ -28,7 +28,7 @@ use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel::r2d2::{ConnectionManager, Pool, PooledConnection};
 use diesel::row::Row;
 use diesel::sql_types::{
-    BigInt, Bool, Date, Double, Float, Integer, Nullable, SmallInt, Text, Timestamp, Untyped,
+    Array, BigInt, Bool, Date, Double, Float, Integer, Nullable, SmallInt, Text, Timestamp, Untyped,
 };
 #[cfg(feature = "db-sqlite")]
 use diesel::sqlite::{Sqlite, SqliteConnection};
@@ -125,6 +125,57 @@ enum Bind {
     Timestamp(Option<NaiveDateTime>),
     #[cfg(feature = "db-postgres")]
     Timestamptz(Option<DateTime<Utc>>),
+    #[cfg(feature = "db-postgres")]
+    Jsonb(Option<serde_json::Value>),
+    #[cfg(feature = "db-postgres")]
+    Array(PgArray),
+}
+
+/// A PostgreSQL array parameter.
+#[cfg(feature = "db-postgres")]
+#[derive(Debug)]
+enum PgArray {
+    Bool(Option<Vec<bool>>),
+    SmallInt(Option<Vec<i16>>),
+    Int(Option<Vec<i32>>),
+    BigInt(Option<Vec<i64>>),
+    Float(Option<Vec<f32>>),
+    Double(Option<Vec<f64>>),
+    Text(Option<Vec<String>>),
+}
+
+#[cfg(feature = "db-postgres")]
+impl PgArray {
+    fn from_value(kind: sea_query::ArrayType, items: Option<Vec<Value>>) -> Result<Self, String> {
+        use sea_query::ArrayType;
+        macro_rules! collect {
+            ($variant:ident, $inner:ident) => {
+                Self::$variant(
+                    items
+                        .map(|items| {
+                            items
+                                .into_iter()
+                                .map(|item| match item {
+                                    Value::$inner(Some(item)) => Ok(item),
+                                    _ => Err("unsupported array element".to_owned()),
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?,
+                )
+            };
+        }
+        Ok(match kind {
+            ArrayType::Bool => collect!(Bool, Bool),
+            ArrayType::SmallInt => collect!(SmallInt, SmallInt),
+            ArrayType::Int => collect!(Int, Int),
+            ArrayType::BigInt => collect!(BigInt, BigInt),
+            ArrayType::Float => collect!(Float, Float),
+            ArrayType::Double => collect!(Double, Double),
+            ArrayType::String => collect!(Text, String),
+            _ => return Err("unsupported array element type".into()),
+        })
+    }
 }
 
 impl Bind {
@@ -156,6 +207,15 @@ impl Bind {
                 Dialect::Postgres => Self::Timestamptz(v.map(|v| v.with_timezone(&Utc))),
                 _ => return Err("unsupported parameter type".into()),
             },
+            Value::Json(v) => match dialect {
+                #[cfg(feature = "db-postgres")]
+                Dialect::Postgres => Self::Jsonb(v.map(|json| *json)),
+                _ => Self::Text(v.map(|json| json.to_string())),
+            },
+            #[cfg(feature = "db-postgres")]
+            Value::Array(kind, items) if dialect == Dialect::Postgres => {
+                Self::Array(PgArray::from_value(kind, items.map(|items| *items))?)
+            }
             other => return Err(format!("unsupported parameter type {other:?}")),
         })
     }
@@ -254,6 +314,10 @@ impl QueryFragment<Sqlite> for DynQuery {
                     Bind::Timestamptz(_) => Err(diesel::result::Error::QueryBuilderError(
                         "offset timestamps are bound as text on SQLite".into(),
                     )),
+                    #[cfg(feature = "db-postgres")]
+                    Bind::Jsonb(_) | Bind::Array(_) => Err(diesel::result::Error::QueryBuilderError(
+                        "PostgreSQL-only parameter".into(),
+                    )),
                 })?;
             }
         }
@@ -272,6 +336,18 @@ impl QueryFragment<Pg> for DynQuery {
                     Bind::Timestamptz(v) => {
                         out.push_bind_param::<Nullable<diesel::sql_types::Timestamptz>, _>(v)
                     }
+                    Bind::Jsonb(v) => out.push_bind_param::<Nullable<diesel::sql_types::Jsonb>, _>(v),
+                    Bind::Array(array) => match array {
+                        PgArray::Bool(v) => out.push_bind_param::<Nullable<Array<Bool>>, _>(v),
+                        PgArray::SmallInt(v) => {
+                            out.push_bind_param::<Nullable<Array<SmallInt>>, _>(v)
+                        }
+                        PgArray::Int(v) => out.push_bind_param::<Nullable<Array<Integer>>, _>(v),
+                        PgArray::BigInt(v) => out.push_bind_param::<Nullable<Array<BigInt>>, _>(v),
+                        PgArray::Float(v) => out.push_bind_param::<Nullable<Array<Float>>, _>(v),
+                        PgArray::Double(v) => out.push_bind_param::<Nullable<Array<Double>>, _>(v),
+                        PgArray::Text(v) => out.push_bind_param::<Nullable<Array<Text>>, _>(v),
+                    },
                 })?;
             }
         }
@@ -290,6 +366,10 @@ impl QueryFragment<Mysql> for DynQuery {
                     #[cfg(feature = "db-postgres")]
                     Bind::Timestamptz(_) => Err(diesel::result::Error::QueryBuilderError(
                         "offset timestamps are unsupported on MySQL".into(),
+                    )),
+                    #[cfg(feature = "db-postgres")]
+                    Bind::Jsonb(_) | Bind::Array(_) => Err(diesel::result::Error::QueryBuilderError(
+                        "PostgreSQL-only parameter".into(),
                     )),
                 })?;
             }
@@ -351,6 +431,54 @@ fn sqlite_value<'a, R: Row<'a, Sqlite>>(
                 .transpose()?,
             )
         }
+        ColumnType::Json | ColumnType::JsonBinary => {
+            json_text(read::<Sqlite, _, Nullable<Text>, _>(row, name)?, name)?
+        }
+        _ => return Err(format!("unsupported Diesel result type for field `{name}`")),
+    })
+}
+
+// SQLite and MySQL return JSON as text; normalize it like the other adapters.
+#[cfg(any(feature = "db-sqlite", feature = "db-mysql"))]
+fn json_text(text: Option<String>, name: &str) -> Result<Value, String> {
+    let json = text
+        .map(|text| serde_json::from_str::<serde_json::Value>(&text))
+        .transpose()
+        .map_err(|error| format!("cannot read field `{name}`: {error}"))?;
+    Ok(Value::Json(json.map(Box::new)))
+}
+
+#[cfg(feature = "db-postgres")]
+fn postgres_array<'a, R: Row<'a, Pg>>(
+    row: &R,
+    name: &str,
+    element: &ColumnType,
+) -> Result<Value, String> {
+    macro_rules! array {
+        ($sql:ty, $ty:ty, $kind:ident, $variant:ident) => {
+            Value::Array(
+                sea_query::ArrayType::$kind,
+                read::<Pg, _, Nullable<Array<$sql>>, Option<Vec<$ty>>>(row, name)?.map(|items| {
+                    Box::new(
+                        items
+                            .into_iter()
+                            .map(|item| Value::$variant(Some(item)))
+                            .collect(),
+                    )
+                }),
+            )
+        };
+    }
+    Ok(match element {
+        ColumnType::Boolean => array!(Bool, bool, Bool, Bool),
+        ColumnType::SmallInteger => array!(SmallInt, i16, SmallInt, SmallInt),
+        ColumnType::Integer => array!(Integer, i32, Int, Int),
+        ColumnType::BigInteger => array!(BigInt, i64, BigInt, BigInt),
+        ColumnType::Float => array!(Float, f32, Float, Float),
+        ColumnType::Double => array!(Double, f64, Double, Double),
+        ColumnType::Char(_) | ColumnType::String(_) | ColumnType::Text => {
+            array!(Text, String, String, String)
+        }
         _ => return Err(format!("unsupported Diesel result type for field `{name}`")),
     })
 }
@@ -383,6 +511,13 @@ fn postgres_value<'a, R: Row<'a, Pg>>(
             )?
             .map(|datetime| datetime.fixed_offset()),
         ),
+        ColumnType::Json | ColumnType::JsonBinary => Value::Json(
+            read::<Pg, _, Nullable<diesel::sql_types::Jsonb>, Option<serde_json::Value>>(
+                row, name,
+            )?
+            .map(Box::new),
+        ),
+        ColumnType::Array(element) => postgres_array(row, name, element)?,
         _ => return Err(format!("unsupported Diesel result type for field `{name}`")),
     })
 }
@@ -420,6 +555,9 @@ fn mysql_value<'a, R: Row<'a, Mysql>>(
         ColumnType::Date => Value::ChronoDate(read::<Mysql, _, Nullable<Date>, _>(row, name)?),
         ColumnType::DateTime | ColumnType::Timestamp => {
             Value::ChronoDateTime(read::<Mysql, _, Nullable<Timestamp>, _>(row, name)?)
+        }
+        ColumnType::Json | ColumnType::JsonBinary => {
+            json_text(read::<Mysql, _, Nullable<Text>, _>(row, name)?, name)?
         }
         _ => return Err(format!("unsupported Diesel result type for field `{name}`")),
     })

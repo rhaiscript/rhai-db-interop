@@ -59,6 +59,13 @@ Filters accept field and variable names, primitive literals, arithmetic, compari
   date/time functions.
 - With a column, `== ()` means `IS NULL` and `!= ()` means `IS NOT NULL`. Variables holding `()` use
   ordinary SQL null comparison.
+- JSON fields (`Json`/`JsonBinary`) are exchanged as JSON text: reads return the document as a
+  string, writes accept a string and reject invalid JSON. Use `parse_json` in Rhai. On PostgreSQL
+  the column must be `jsonb`.
+- Array fields (PostgreSQL only; text, boolean, integer and float elements) read as Rhai arrays
+  and are written from Rhai arrays (`()` elements are rejected). Filters support `x in tags`,
+  `x !in tags`, `tags.contains(x)` (`x = ANY(tags)`) and `tags.len` (`cardinality(tags)`).
+  Declare them as `ColumnType::Array(..)`; SQLite and MySQL reject them.
 - Unsupported field types, functions and expressions return errors. Backends validate key types and
   capabilities before issuing a request.
 

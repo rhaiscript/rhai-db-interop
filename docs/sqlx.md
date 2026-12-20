@@ -81,5 +81,7 @@ Identical to the [SeaORM guide](sea-orm.md#5-sessions-and-transactions): `backen
 
 ## Notes
 
+- JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
+- PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
 - Inserts use `RETURNING` where supported, so post-insert triggers cannot break the read-back.
 - Syntax: [tutorial](syntax-tutorial.md). Semantics: [reference](reference.md).

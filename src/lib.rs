@@ -65,8 +65,10 @@ pub enum FieldType {
     DateTimeWithOffset,
     /// A UUID.
     Uuid,
-    /// JSON data.
+    /// JSON data, exchanged as JSON text.
     Json,
+    /// A PostgreSQL array, exchanged as a Rhai array.
+    Array,
     /// A backend-specific or otherwise unclassified type.
     Other,
 }

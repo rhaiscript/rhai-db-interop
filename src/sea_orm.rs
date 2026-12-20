@@ -136,7 +136,7 @@ where
         }
         // The entity query returns every model column. Reject unsupported
         // result types before sending any request to the database.
-        validate_result_types::<E>()?;
+        validate_result_types::<E>(self::dialect(dialect)?)?;
         let mut query = E::find();
         let keyed = match read {
             Read::Count(_) => unreachable!("count reads return before building an entity query"),
@@ -230,7 +230,7 @@ where
         let dialect = database_dialect(&db)?;
         match mutation {
             Mutation::Insert { key, values } => {
-                validate_result_types::<E>()?;
+                validate_result_types::<E>(self::dialect(dialect)?)?;
                 let mut active = E::ActiveModel::default();
                 for (name, value) in values {
                     let col = column::<E>(&name)?;
@@ -417,18 +417,24 @@ where
     }
 }
 
-fn validate_result_types<E: EntityTrait>() -> Result<(), String> {
+fn validate_result_types<E: EntityTrait>(dialect: Dialect) -> Result<(), String> {
     for column in E::Column::iter() {
-        if !matches!(
-            common_type(column.def().get_column_type()),
-            FieldType::Boolean
-                | FieldType::Integer
-                | FieldType::Float
-                | FieldType::String
-                | FieldType::Date
-                | FieldType::DateTime
-                | FieldType::DateTimeWithOffset
-        ) {
+        let ty = column.def().get_column_type().clone();
+        let supported = match common_type(&ty) {
+            FieldType::Array => dialect == Dialect::Postgres && sql::is_supported_array(&ty),
+            common => matches!(
+                common,
+                FieldType::Boolean
+                    | FieldType::Integer
+                    | FieldType::Float
+                    | FieldType::String
+                    | FieldType::Date
+                    | FieldType::DateTime
+                    | FieldType::DateTimeWithOffset
+                    | FieldType::Json
+            ),
+        };
+        if !supported {
             return Err(format!(
                 "unsupported SeaORM result type for field `{}`",
                 column.as_str()
