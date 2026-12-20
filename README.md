@@ -4,13 +4,14 @@ Database query syntax for [Rhai](https://rhai.rs), as a
 [custom syntax](https://rhai.rs/book/engine/custom-syntax.html) you register on an `Engine`.
 Well suited to **admin consoles**: a compact, guarded query language for operators.
 
-```rhai
+```js
 @users[42].email                                    // keyed lookup
 @users where active && age > minimum order -age limit 10
 @users[42] do update age += 1                       // atomic update
 @users where age < 18 do delete
 ```
 
+> [!WARNING]
 > Experimental: syntax and APIs may change.
 
 ## Features
@@ -22,9 +23,10 @@ Well suited to **admin consoles**: a compact, guarded query language for operato
 - Introspection: `@users describe`, model-name listing for completion
 - Adapters for SeaORM, SQLx and Diesel (SQLite, PostgreSQL, MySQL), or implement `Backend`
 
-Reads return whole records as maps (pick fields in Rhai). Calculated columns, column aliases,
-aggregates, joins and relations are not supported; see
-[what is not supported](docs/syntax-tutorial.md#12-what-is-not-supported).
+> [!NOTE]
+> Reads return whole records as maps (pick fields in Rhai). Calculated columns, column aliases,
+> aggregates, joins and relations are not supported; see
+> [what is not supported](docs/syntax-tutorial.md#12-what-is-not-supported).
 
 ## Quick start
 
@@ -81,8 +83,10 @@ PostgreSQL/MySQL tests are `#[ignore]`d. Set `RHAI_TEST_POSTGRES_URL` (role must
 cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
 ```
 
-For MySQL add `db-mysql` and filter on `mysql`; Diesel needs `libmariadb-dev`. MySQL rejects
-`TimestampWithTimeZone` columns. The two skipped tests are explained in `DB-HANDOFF.md`.
+- For MySQL add `db-mysql` and filter on `mysql`.
+- Diesel needs `libmariadb-dev`.
+- MySQL rejects `TimestampWithTimeZone` columns.
+- The two skipped tests are explained in `DB-HANDOFF.md`.
 
 ## License
 

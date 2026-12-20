@@ -17,11 +17,12 @@ Every expression is `@model` followed by one of:
 | `describe` | model metadata |
 | `@>begin` … `@>transaction {}` | transactions |
 
-Records are maps; multi-row reads return arrays of maps. A bare `@users` is invalid.
+- Records are maps; multi-row reads return arrays of maps.
+- A bare `@users` is invalid.
 
 ## 2. Lookup
 
-```rhai
+```js
 @users[42]            // map; error if missing
 @users[42].email      // property access on the result
 @users.alice          // string key "alice" (single-field keys only)
@@ -30,17 +31,18 @@ Records are maps; multi-row reads return arrays of maps. A bare `@users` is inva
 
 ## 3. Select rows
 
-```rhai
+```js
 @users::all
 @users where active
 @users where active && age > 30
 ```
 
-Capped at 100 rows by default; exceeding it is an error (`register_with_limit` changes it).
+> [!NOTE]
+> Reads are capped at 100 rows by default; exceeding the cap is an error (`register_with_limit` changes it).
 
 ## 4. Filters
 
-```rhai
+```js
 let minimum = 18;
 @users where age > minimum               // variables become bound values
 @users where age in [18, 30]             // IN
@@ -54,12 +56,15 @@ let minimum = 18;
 @users[42] do update age = if age > 30 { age - 10 } else { age }
 ```
 
-`if` expressions become `CASE WHEN`; `else if` chains add arms, and a missing `else` yields
-`NULL`. Each branch must be a single expression. Constant conditions are folded (`if true { a }`
-becomes `a`), as are constant `??` operands (`() ?? age` becomes `age`).
+- `if` expressions become `CASE WHEN`; `else if` chains add arms.
+- A missing `else` yields `NULL`.
+- Each branch must be a single expression.
+- Constant conditions are folded (`if true { a }` becomes `a`), as are constant `??` operands
+  (`() ?? age` becomes `age`).
+- Column-free subexpressions (`minimum * 2`) are evaluated once in Rhai and bound as values.
 
-A name that is both a column and a variable is an error. `where true` is rejected; use `::all`.
-Column-free subexpressions (`minimum * 2`) are evaluated once in Rhai and bound as values.
+> [!WARNING]
+> A name that is both a column and a variable is an error. `where true` is rejected; use `::all`.
 
 ### Functions
 
@@ -73,14 +78,14 @@ or calls (`lower(name)`).
 | Numeric | `abs`, `sign`, `round([digits])`, `floor`, `ceil`, `+ - * / %` |
 | Null | `coalesce(a, b, ...)`, `a ?? b`, `== ()`, `!= ()` |
 
-Arithmetic, rounding and division by zero follow the database. Matching needs a string (or `()`)
-as the search value, not another column.
+- Arithmetic, rounding and division by zero follow the database.
+- Matching needs a string (or `()`) as the search value, not another column.
 
 ### Dates and times
 
 Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601 (offset-free means UTC).
 
-```rhai
+```js
 @orders where due.year == 2025
 @orders where due < today().add_days(7)
 @orders where created.diff_days(shipped) > 3
@@ -96,12 +101,13 @@ Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601 (offset-free mean
 | Other | `.truncate(unit)`, `.format(pattern)` (`%Y %m %d %H %M %S %%`) |
 | Constructors | `date(str)`, `datetime(str)`, `today()`, `now()` |
 
-Month and year arithmetic clamps to month end. Set a time zone for offset-free input with
-`backend.set_default_timezone("America/New_York")`. See the [reference](reference.md) for details.
+- Month and year arithmetic clamps to month end.
+- Set a time zone for offset-free input with `backend.set_default_timezone("America/New_York")`.
+- See the [reference](reference.md) for details.
 
 ## 5. Order, offset, shape
 
-```rhai
+```js
 @users where active order -age limit 10
 @users where active order age desc, name asc limit 10
 @users::all order name offset 20 limit 10
@@ -112,11 +118,12 @@ Month and year arithmetic clamps to month end. Set a time zone for offset-free i
 @users order -age limit 3                // ::all optional here
 ```
 
-Use `+`/`-` or `asc`/`desc` per field, not both. The key breaks ties.
+- Use `+`/`-` or `asc`/`desc` per field, not both.
+- The key breaks ties.
 
 ## 6. Drafts and inserts
 
-```rhai
+```js
 let draft = @users::new;
 draft.name = "Ann";
 draft.age = 30;
@@ -130,7 +137,7 @@ Omitted fields use database defaults.
 
 ## 7. Updates
 
-```rhai
+```js
 @users[42] do update age = age + 1
 @users[42] do update age += 1            // += -= *= /= %=
 @users where active do update age += 1
@@ -138,11 +145,12 @@ Omitted fields use database defaults.
 @users::all do update active = true
 ```
 
-Updates are atomic in the database. No order/offset/limit on writes.
+- Updates are atomic in the database.
+- Writes take no `order`, `offset` or `limit`.
 
 ## 8. Deletes
 
-```rhai
+```js
 @users[42] do delete
 @users where age < 18 do delete
 @users::all do delete
@@ -150,15 +158,15 @@ Updates are atomic in the database. No order/offset/limit on writes.
 
 ## 9. Describe
 
-```rhai
+```js
 @users describe
 ```
 
-Prints fields, types, key order and known nullability/defaults via `print`; returns `()`.
+Prints fields, types, key order and known nullability/defaults via `print`, and returns `()`.
 
 ## 10. Transactions
 
-```rhai
+```js
 @>begin
 @accounts[1] do update balance -= 100
 @accounts[2] do update balance += 100
@@ -170,19 +178,23 @@ Prints fields, types, key order and known nullability/defaults via `print`; retu
 }
 ```
 
-Standalone commands autocommit. Use one `backend.session()` per console.
+- Standalone commands autocommit.
+- Use one `backend.session()` per console.
 
 ## 11. Safety
 
 - Writes to all rows need `::all`; reads are capped.
 - `register_read_only` rejects mutations.
 - `guard_mutations(backend, |model, mutation| ...)` vetoes or confirms writes.
-- Guards are not a security boundary; use database permissions.
+
+> [!CAUTION]
+> Guards are not a security boundary. Use database permissions.
 
 ## 12. What is not supported
 
-Reads always return the entire record as a map, so there is no column list: take what you need
-in Rhai (`@users[42].email`, or `.map(|u| u.name)` on an array result).
+> [!NOTE]
+> Reads always return the entire record as a map, so there is no column list. Take what you need
+> in Rhai (`@users[42].email`, or `.map(|u| u.name)` on an array result).
 
 | Not supported | Notes |
 |---|---|
@@ -207,6 +219,7 @@ in Rhai (`@users[42].email`, or `.map(|u| u.name)` on an array result).
 | Unfiltered writes without `::all`; `where true` | Rejected by design |
 | Unlimited result arrays | Capped (default 100) |
 
-Unsupported field types, functions and backend capabilities return an explicit error.
+> [!NOTE]
+> Unsupported field types, functions and backend capabilities return an explicit error.
 
 Next: [reference](reference.md).
