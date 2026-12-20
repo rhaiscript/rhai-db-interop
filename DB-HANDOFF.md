@@ -6,6 +6,8 @@ tests, and future implementation now belong in `rhai-db-interop`. This crate
 registers directly on a Rhai engine and has no `rhai-console` dependency.
 Console-specific script tests were converted to engine script tests; actual
 console/REPL integration remains unverified. The generator remains in Rhai.
+Console integration is optional advanced work in Phase 6, not a Phase 3
+completion requirement.
 The branch's original console integration and tests are preserved for reference
 in `migration/rhai-console-integration.patch`, based on `rhai-console` commit
 `3033840` against `041f457`. The patch is not built or required by this crate.
@@ -75,9 +77,9 @@ while keeping the entire DSL as the design target:
    expressions and capabilities must fail explicitly.
 5. Expand the shared representation, grammar, and SeaORM adapter together for
    ordering, offset, first/last, count, exists/!exists, and
-   date/time. Then add writes and safeguards, followed by transactions and
-   complete console integration. Relations (`with`) and lazy relations are an
-   independent later phase (Phase 6, Advanced features). Validate each capability end to end; a mock
+   date/time. Then add writes and safeguards, followed by transactions.
+   Console integration, relations (`with`), and lazy relations are later
+   advanced work (Phase 6). Validate each capability end to end; a mock
    implementation alone does not complete a feature.
 6. Implement Diesel and SQLx independently in their combined slice, then REST
    independently. Test actual backend guarantees and report unsupported
@@ -127,10 +129,23 @@ handoff with progress and newly agreed decisions after each slice.
   string containment, string functions, and raw SQL `like` patterns.
   Inline update RHS expressions are lowered to SQL atomically. Column-free
   subexpressions are evaluated in Rhai; database date/time functions remain
-  symbolic. Unsupported result types and functions error explicitly. There is
-  no date conversion, timezone configuration, DB commands,
-  transactions, DB completion/help, `describe`, interactive confirmation, or
-  built-in read-only mode (`with` relations and lazy relations are Phase 6).
+  symbolic. Unsupported result types and functions error explicitly. ISO date
+  and timestamp field conversion and date/time part extraction are supported;
+  date fields also support adding and subtracting days, months and years, day differences,
+  formatting with `%Y`, `%m`, `%d` and `%%`, captured ISO date/time parsing, and
+  `today()` and `now()` use the database's current UTC date and timestamp;
+  SQLite's `now()` has millisecond resolution.
+  Timestamp formatting also supports `%H`, `%M` and `%S` in UTC.
+  PostgreSQL extraction from offset timestamps is explicitly UTC rather than
+  using the server session timezone; this SQL has not been executed here.
+  Naive and offset timestamps normalize to UTC. The default IANA timezone for
+  naive input is configurable, with ambiguous and nonexistent local times
+  rejected; explicit offsets take precedence. `@m describe` prints registered
+  metadata without fetching records. SeaORM provides manual and block
+  transactions with explicit per-host sessions; console exit integration,
+  DB completion/help, and interactive confirmation are optional Phase 6 work
+  (as are `with` relations and lazy relations). Opt-in read-only
+  registration rejects writes through that registration.
   An optional backend wrapper provides a host-supplied mutation policy. Real
   database tests do not establish interactive REPL behavior.
 - The shared query representation is provisional until checked against
@@ -189,8 +204,8 @@ The agreed key and command syntax is below. Rhai permits only one parser per
 starting keyword, so extend the combined `@` grammar rather than registering
 another parser. The graph-based generator avoids the old exponential path
 expansion. By user decision, the current grammar supports 16 key components,
-32 sort keys and 64 inline assignments; repetitions remain bounded. `@@` and
-`@>` were prototyped but are not in the production grammar.
+32 sort keys and 64 inline assignments; repetitions remain bounded. `@>` is
+implemented for transactions; `@@` remains a prototype.
 
 The remaining syntax is intended design, **not yet a validated formal
 grammar**.
@@ -304,9 +319,9 @@ is registered.
   normal comparison.
 - Metadata records common field types so adapters can convert ISO 8601 strings
   when comparing with date/time columns. Invalid dates must error.
-- The default timezone must be configurable. Explicit offsets take precedence;
-  ambiguous or nonexistent local times must error. Behavior when **no default
-  timezone is configured** still needs a decision.
+- The default timezone must be configurable. For now, if none is explicitly
+  configured, use UTC. Explicit offsets take precedence; ambiguous or
+  nonexistent local times in a configured timezone must error.
 - Month/year arithmetic clamps at month end. Formatting uses a documented
   common subset. Native adapters retain any additional precision, nullability,
   and backend-specific metadata they need.
@@ -411,6 +426,28 @@ not yet an adequate contract for the complete DSL. The following are review
 findings and the design direction for staged implementation, not completed
 features or a frozen API:
 
+- A focused API-level compatibility review found that Diesel and SQLx can
+  represent the core keyed/filter/selection and mutation operations, but not
+  through a single untyped query path. Diesel needs per-model typed dispatch
+  from registered field names to expressions; SQLx needs validated identifier
+  mappings and backend-specific binding/conversion for captured values.
+  Atomic assignments must remain database expressions in either adapter.
+  Neither result establishes compile-time or runtime compatibility for an
+  adapter that is not implemented here.
+- REST is only compatible as a configured, capability-limited adapter, not as
+  a general database abstraction. It must map supported operations per model,
+  follow server-driven pages far enough to detect array-cap overflow, and
+  reject filters, ordering, counts, or writes that cannot preserve the
+  requested semantics. A timeout after a write can have an unknown outcome;
+  the current result contract has no structured unknown-outcome variant, so
+  REST write handling must make that uncertainty explicit and must never
+  imply that retrying is safe. For OData, server-driven pages use sequential,
+  opaque `@odata.nextLink` continuations; see the [paging contract](https://learn.microsoft.com/en-us/odata/webapi-8/fundamentals/server-driven-paging).
+- This review does not complete cross-adapter validation: no Diesel, SQLx, or
+  REST adapter exists in this crate. Phase 2 remains incomplete pending
+  validation against representative adapters. Phase 3 may proceed
+  incrementally, but the shared contract remains provisional for those
+  adapters.
 - API-level review of representative filtered, ordered, limited reads:
   [Diesel](https://docs.diesel.rs/2.2.x/diesel/query_dsl/trait.QueryDsl.html)
   provides filtering, ordering, limits, and boxed queries, but a future adapter
@@ -492,22 +529,19 @@ features or a frozen API:
   into the backend-neutral contract or preclude a separate 1.x integration.
 - Name adapter feature flags with the `db-` prefix, starting with
   `db-sea-orm`; keep the backend-neutral base feature as `db`.
-- Expose `Console::with_db(backend)` from a feature-gated file under `db`.
-  The console core uses a generic engine-configuration hook rather than
-  embedding database-specific integration. The application supplies the
-  backend, which can be kept in its state along with its existing pool.
-  Keep changes to the original console code minimal and encapsulate DB
-  functionality under `db` wherever possible.
+- The historical console integration proposed `Console::with_db(backend)`
+  through a generic engine-configuration hook. Any future integration is
+  optional Phase 6 work in the host, not a dependency of this crate.
 
 ## Remaining gaps (as of this handoff)
 
 ### Safety assessment before production use
 
 The current tests are a baseline, not evidence that the console is safe for
-production writes. An optional mutation policy can reject writes, but built-in
-read-only mode, interactive confirmation, and transactions are still
-unimplemented; use isolated test databases until the write-safety gaps have
-been addressed and verified. In particular:
+production writes. Opt-in read-only registration and an optional mutation
+policy reject writes through that registration, but interactive confirmation
+and console exit cleanup are still unimplemented; use isolated test databases until
+the write-safety gaps have been addressed and verified. In particular:
 
 - Literal `where true` and standalone variable/constant filters are rejected,
   but this is not a broad-write safeguard. The user explicitly accepts the
@@ -525,6 +559,15 @@ been addressed and verified. In particular:
   therefore write NULL to a nullable field rather than fail. Establish the
   desired write policy and test arithmetic, type/range conversion and NULL
   behavior against each supported database.
+- SQLite timestamp predicates normalize ISO text and integer Unix seconds to
+  comparable instant keys without rounding fractional seconds. Offset-free
+  stored values are assumed UTC. This assumes valid ISO text in SQLite's
+  supported year range or Unix-second integers; leap seconds and Julian-day
+  reals are unsupported. Inputs finer than nanoseconds are rejected when they
+  would lose precision. SeaORM record decoding itself has nanosecond precision.
+  Normalized predicates cannot use ordinary timestamp indexes; ordering still
+  uses raw storage order and requires strictly comparable per-column storage.
+  PostgreSQL timestamp behavior and session-timezone effects need validation.
 - SQLite and PostgreSQL tests verify unchanged database state for several
   invalid multi-field writes, key conflicts, type/range errors, constraints,
   unknown fields, primary-key changes and malformed filters, including a
@@ -554,28 +597,48 @@ been addressed and verified. In particular:
   a reported write failure means the write did not happen.
 - Exercise concurrent atomic updates, post-write failures and unknown outcomes,
   constraint failures, and—once implemented—rollback and session cleanup.
-  Test PostgreSQL and SQLite and actual REPL/script paths; SQLite-only success
-  does not establish PostgreSQL write semantics. MySQL is deferred to Phase 6.
+  Test PostgreSQL and SQLite engine/script paths; SQLite-only success does not
+  establish PostgreSQL write semantics. Actual REPL paths and MySQL are
+  deferred to Phase 6.
 
 Phase 3 (SeaORM vertical slice) still to do:
 
-1. Date/time: adapter-side ISO string-to-date/datetime conversion, timezone
-   configuration (decide the no-default-timezone behavior), mapped functions
-   and properties (`created_at.year`, `add_days`), and tests (invalid ISO,
-   offsets, DST, month-end clamping, formatting, unsupported functions).
-2. `@users describe`, model/field completion, help, and output formatting
-   (needs richer `Model` metadata: nullability, defaults, insert requirements).
-3. Interactive confirmation and built-in read-only mode. The backend-neutral
-   `guard_mutations` wrapper provides an optional host-supplied policy; no
-   policy preserves existing write behavior.
+1. Date/time: ISO date and timestamp fields support reads, comparisons, writes,
+   UTC normalization, year/month/day/hour/minute/second extraction, and
+   date-field day/month/year arithmetic and differences, timestamp arithmetic
+   and differences through days, formatting, truncation, captured date and
+   timestamp parsing, and UTC `today()`/`now()` with SeaORM (SQLite tested;
+   PostgreSQL tests added but not run here). Calendar differences count whole
+   units from the earlier date with month-end clamping and reverse sign when
+   arguments are reversed. SQLite returns NULL for dates outside its supported
+   range. Timestamp calendar differences use the same rule with UTC time and
+   fractional seconds. Tests cover unsupported date/time operations and
+   rejected writes without modifying records. Calendar functions can be
+   nested or chained; SQLite timestamp normalization and
+   arithmetic use scalar subqueries to avoid multiplying nested SQL expressions.
+2. `@users describe` prints visible field types, key order and known metadata.
+   SeaORM uses entity definitions, not the live schema, and leaves uncertain
+   insert requirements unknown. Hosts can enumerate SeaORM's registered
+   models with `Backend::model_names` and retrieve fields with `model`.
+   Console completion, help, and formatting are deferred to Phase 6.
+3. Backend-neutral `register_read_only`
+   and `register_read_only_with_limit` reject writes through that registration;
+   `guard_mutations` also supports host-supplied policies. Default registration
+   preserves existing write behavior. Interactive confirmation is optional
+   host integration in Phase 6.
 4. Verify matched-row update counts per adapter. SeaORM tests cover matched
    no-op and unmatched updates on PostgreSQL and SQLite.
-5. Block and session-scoped `@>` transactions, including exit-path cleanup.
+5. SeaORM block and session-scoped `@>` transactions are implemented and
+   tested on SQLite. PostgreSQL coverage was added but not run here. Hosts
+   that exit without destructors must explicitly call
+   `session.rollback_if_open()` before terminating; actual console exit-path
+   integration belongs to Phase 6.
 6. Async-hosted, current-thread and pool-shutdown tests pass in the latest
    SQLite test run; rerun them after further worker or connection changes.
 7. Cross-check the contract against representative Diesel, SQLx, and REST
    cases before freezing it.
-8. Relations (`with`) and lazy relations moved to Phase 6 (Advanced features).
+8. Console integration, relations (`with`), and lazy relations are Phase 6
+   (Advanced features), not Phase 3 completion requirements.
 
 Phase 2 progress and remaining checks:
 
@@ -649,7 +712,7 @@ and lazy composition (`@@`, `@(q)`) are Phase 6.
 6. Test against a real database: key boundaries and types, collisions,
    filters, SQL nulls, malformed input, result shapes, cap overflow, and
    backend errors.
-7. Preserve the synchronous console API: Rhai blocks until the asynchronous
+7. Preserve the synchronous Rhai-facing API: Rhai blocks until the asynchronous
    operation returns, using a dedicated worker/runtime bridge. Avoid nested
    runtimes and blocking a runtime thread the database needs; test standalone
    and async-hosted use, including a current-thread async host.
@@ -662,37 +725,55 @@ REST cases before considering the shared interface settled.
 
 - Done: ordering, offset, first/last/limit/tail, count, exists.
 - Remaining: none. `!exists` is not a clause; use `!@users where active exists`.
-- Implement adapter-side string-to-date/date-time conversion, timezone
-  configuration, and mapped functions.
+- Date and timestamp fields support ISO string conversion and date/time part
+  extraction in SeaORM; date fields support day/month/year arithmetic and
+  formatting with `%Y`, `%m`, `%d` and `%%`; timestamps also support `%H`,
+  `%M` and `%S` in UTC. `date(value)` and `datetime(value)` validate captured
+  ISO strings. Other format directives are unsupported.
+  Configurable IANA timezone parsing rejects DST gaps and folds. Timestamp
+  arithmetic, whole-unit differences through days, and truncation use UTC.
+  Date month/year differences count signed whole units from the earlier date
+  using month-end clamping. Timestamp month/year differences also compare UTC
+  time and fractional seconds. Tests cover unsupported operations and
+  rejection before writes.
 - Test invalid ISO values, offsets, DST boundaries, month-end clamping,
   formatting, and unsupported functions against real backends.
-- Add model/field completion, help, and output formatting.
+- `Backend::model_names` and `model` provide locally registered metadata for
+  hosts. Console completion, help, and output formatting are Phase 6.
 
-### Writes and console safeguards
+### Writes and host safeguards
 
 - Done: drafts, inserts, updates, deletes, `::all` guard, and atomic-capable
   contract, tested on SQLite. Omitted draft fields permit backend defaults;
   `()` is explicit null.
 - Inserts return stored records; updates and deletes return counts. Returned
   maps do not save themselves.
-- Remaining: interactive confirmation and built-in read-only mode.
+- Read-only registration is implemented; interactive confirmation is Phase 6.
 - Validate complete commands and collisions before mutation. Verify matched-row
   counts per adapter.
-- Implement `@users describe` as the permission-filtered table described above.
+- Done: `@users describe` prints visible registered metadata via Rhai's print
+  handler without fetching records. Backend-specific details are optional;
+  SeaORM reports declared nullability, defaults, and auto-generated keys.
 
 ### Transactions
 
-Implement block and session-scoped `@>` transactions. Standalone commands
-autocommit; an open manual transaction rolls back on session end. Test
-commits, errors, rollback, and session termination, including exit paths.
+SeaORM supports block and session-scoped `@>` transactions. Standalone commands
+autocommit; dropping the last session handle rolls back an open transaction.
+Each console must register a distinct `backend.session()`; sharing a session
+shares its transaction. A block cannot be closed with manual commands. The
+worker runs different sessions concurrently so a session waiting on the pool
+cannot prevent another from committing. Commit failure can leave an unknown
+outcome. SQLite tests cover cross-evaluation commits, rollback, block errors,
+session termination and pool contention; PostgreSQL execution remains to be
+verified. Console exit paths belong to Phase 6. Hosts must explicitly roll back
+before process exit, which bypasses destructors. `rollback_if_open()` provides
+an idempotent host-side manual-transaction cleanup operation; it rejects a
+running block transaction.
 
-## Phase 4 — Console integration
+## Phase 4 — Moved
 
-Add model/field completion, help, output formatting, confirmation hooks, and
-read-only mode. Script semantics must be consistent between REPL and embedded
-use. Test complete lookup, preview, update, insert, and rollback workflows
-through scripts **and actual REPL use**; compare ergonomics with Rails console.
-Include backend failures and unsupported operations.
+The former console-integration phase is now optional advanced work in Phase 6.
+Phase numbering is retained to keep historical references unambiguous.
 
 ## Phase 5 — Diesel, SQLx, and REST
 
@@ -722,6 +803,22 @@ blindly retried.
 
 Independent of Phases 3–5 once the SeaORM slice is stable; adapters that lack
 support simply reject the syntax.
+
+### Optional console integration
+
+Integrate with a console host without making this crate depend on it. Add
+model/field completion, help, output formatting, interactive confirmation, and
+host read-only controls. Script semantics must be consistent between REPL and
+embedded use. Test complete lookup, preview, update, insert, and rollback
+workflows through scripts **and actual REPL use**; compare ergonomics with
+Rails console. Include backend failures, unsupported operations, and explicit
+transaction cleanup on exit paths that bypass destructors.
+
+Keep the existing host integration surface usable independently: engine
+registration, `model_names`/`model` metadata, Rhai's print handler, mutation
+guards and read-only registration, and isolated SeaORM sessions with explicit
+`rollback_if_open` cleanup. A SQLite integration test exercises these hooks
+together across evaluations, but does not establish actual console behavior.
 
 ### MySQL integration
 
@@ -769,9 +866,11 @@ settled so deferred queries can carry the same clauses.
 
 ## Generator and validation notes
 
-`src/db/database.generated` is about 293 KB with the graph-based generator.
-Use that generator version and regenerate after any `.ungram` change. The `@` handler registration order in
-`src/db/mod.rs` must match the first twelve grammar rules. The remaining
+`src/db/database.generated` is about 298 KB with the graph-based generator.
+The graph-based generator at Rhai commit `f1bfe3bc` reproduces the checked-in
+output; a newer generator with `$raw$` support produces different output.
+Use a matching generator version and regenerate after any `.ungram` change. The `@` handler registration order in
+`src/db/mod.rs` must match the first seventeen grammar rules. The remaining
 rules are reusable helpers, whose separate registrations are not installed.
 The generator requires every helper to start with a literal and uses an acyclic
 graph rather than enumerating complete paths. It still requires finite bounds
@@ -782,6 +881,23 @@ operation on the completed query result; alternatives mixing sign tokens with
 `$expr$` are ambiguous to the generator. The user chose identifier-only grammar
 despite this boundary.
 Do not hand-format it: `--check` compares generated text exactly.
+
+The `describe` slice passed 60 SeaORM/SQLite DB tests, 29 backend-neutral DB
+tests, four adapter unit tests, strict clippy, formatting and generator
+`--check`. Twelve PostgreSQL tests were ignored in this cloud environment;
+they were not rerun for this slice.
+
+The transaction slice passed 67 SeaORM/SQLite DB tests, 30 backend-neutral DB
+tests, four adapter unit tests, strict clippy, formatting and generator
+`--check`. Thirteen PostgreSQL tests, including the new transaction test,
+were ignored here. PostgreSQL execution and console process-exit integration
+remain unverified.
+
+The date/time, method-chain, explicit-cleanup, and completion-metadata slices
+passed 73 SeaORM/SQLite DB tests, 32 backend-neutral DB tests, 14 adapter unit tests,
+strict clippy, formatting and generator `--check`. Fourteen PostgreSQL tests
+were ignored here; the PostgreSQL calendar-difference tests check SQL
+generation only.
 
 The cross-backend change passed 52 library tests and 46 DB tests, including
 the PostgreSQL contract against PostgreSQL 18, plus strict clippy and

@@ -19,6 +19,9 @@ enum Resolved {
     Function(Function),
     Membership,
     Method(Function, bool),
+    Chain,
+    ChainTail,
+    ChainStep(Function),
     Arguments,
 }
 
@@ -364,7 +367,9 @@ pub(super) fn translate(
                 | Expr::Unit(..)
                 | Expr::MethodCall(..)
                 | Expr::Property(..)
-        ) && !requires_database(&Expression::from(expr), model)
+        ) && !matches!(expr, Expr::Dot(pair, ..)
+            if matches!(pair.lhs, Expr::MethodCall(..) | Expr::Property(..)))
+            && !requires_database(&Expression::from(expr), model)
         {
             match context.eval_expression_tree(&Expression::from(expr)) {
                 Ok(value) => {
@@ -423,8 +428,28 @@ pub(super) fn translate(
             Expr::Or(..) => Ok(Resolved::Operator(Operator::Or)),
             Expr::Coalesce(..) => Ok(Resolved::Function(Function::Coalesce)),
             Expr::Dot(pair, flags, ..) if !flags.contains(ASTFlags::NEGATED) => {
-                match method(&pair.rhs) {
-                    Some((function, is_method)) => Ok(Resolved::Method(function, is_method)),
+                if method(&pair.lhs).is_some() {
+                    Ok(Resolved::ChainTail)
+                } else if matches!(&pair.rhs, Expr::Dot(..)) {
+                    Ok(Resolved::Chain)
+                } else {
+                    match method(&pair.rhs) {
+                        Some((function, is_method)) => Ok(Resolved::Method(function, is_method)),
+                        None => Err("unsupported database function or argument count".into()),
+                    }
+                }
+            }
+            Expr::MethodCall(..) | Expr::Property(..)
+                if matches!(
+                    path.get(path.len().saturating_sub(2)),
+                    Some(ASTNode::Expr(Expr::Dot(pair, flags, ..)))
+                        if !flags.contains(ASTFlags::NEGATED)
+                            && method(&pair.lhs).is_some()
+                            && (std::ptr::eq(expr, &pair.lhs) || std::ptr::eq(expr, &pair.rhs))
+                ) =>
+            {
+                match method(expr) {
+                    Some((function, _)) => Ok(Resolved::ChainStep(function)),
                     None => Err("unsupported database function or argument count".into()),
                 }
             }
@@ -632,6 +657,13 @@ fn build(nodes: &mut impl Iterator<Item = (Resolved, usize)>) -> Result<Built, B
                 is_unit_literal: false,
             })
         }
+        Some((Resolved::Chain, 2)) => {
+            let receiver = build(nodes)?.condition;
+            Ok(Built {
+                condition: build_chain(nodes, receiver)?,
+                is_unit_literal: false,
+            })
+        }
         Some((Resolved::Operator(op), count))
             if count == 2 || (count > 2 && matches!(op, Operator::And | Operator::Or)) =>
         {
@@ -669,5 +701,28 @@ fn build(nodes: &mut impl Iterator<Item = (Resolved, usize)>) -> Result<Built, B
             Ok(left)
         }
         _ => Err("invalid database expression tree".into()),
+    }
+}
+
+fn build_chain(
+    nodes: &mut impl Iterator<Item = (Resolved, usize)>,
+    receiver: Condition,
+) -> Result<Condition, Box<EvalAltResult>> {
+    match nodes.next() {
+        Some((Resolved::ChainTail, 2)) => {
+            let receiver = build_chain(nodes, receiver)?;
+            build_chain(nodes, receiver)
+        }
+        Some((Resolved::ChainStep(function), arity)) => {
+            let mut arguments = vec![receiver];
+            for _ in 0..arity {
+                arguments.push(build(nodes)?.condition);
+            }
+            Ok(Condition::Function {
+                function,
+                arguments,
+            })
+        }
+        _ => Err("invalid database method chain".into()),
     }
 }

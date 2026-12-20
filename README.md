@@ -72,7 +72,36 @@ A standalone filter name must be a database column, not a Rhai variable or
 constant; variables can still supply values in expressions such as
 `where age > minimum`. Explicit expressions such as `where cond == true` are
 allowed and can match every row. The array cap also applies to explicit limits.
-Interactive confirmation and built-in read-only mode are not yet implemented.
+Interactive confirmation is not yet implemented.
+
+`@users describe` prints a `Field | Info` table through Rhai's print handler
+and returns `()`, without fetching records. It shows only fields exposed by
+the backend, their script-facing types, primary-key order, and any known
+nullability, defaults, generated values, or insert requirements. SeaORM
+uses entity definitions rather than inspecting the live database schema, so
+unreported properties and defaults remain unknown.
+
+For host-side completion, `Backend::model_names()` returns visible model names
+when the backend supports enumeration; `Backend::model(name)` supplies visible
+fields. SeaORM lists registered models without querying the database. Other
+backends may return an unsupported-operation error.
+
+SeaORM sessions support `@>begin`, `@>commit`, and `@>rollback` across
+evaluations, and `@>transaction { ... }` commits its block on success or
+rolls it back on an escaping error. A block returns its value. Nested
+transactions and manual closes inside a block are rejected. Standalone
+commands autocommit. Create a distinct `Arc::new(backend.session())` for
+each console and register that session on its engine; sharing the same session
+shares its transaction. Dropping the last session handle rolls back an open
+transaction. Hosts that terminate without running destructors must explicitly
+call `session.rollback_if_open()?` before exiting; it returns whether a manual
+transaction was rolled back. It cannot interrupt a running block transaction.
+Keep the pool's runtime alive through cleanup.
+Commit failures can have an unknown outcome.
+
+Use `db::register_read_only(&mut engine, backend)` to reject database mutations
+through that registration while permitting reads and drafts.
+`register_read_only_with_limit` also accepts an array cap.
 
 An application can wrap a backend with a mutation policy. For example, this
 rejects all database syntax writes while permitting reads:
@@ -89,6 +118,27 @@ prevents the backend mutation. No callback means writes remain allowed. Script
 expressions are evaluated before the callback, and backend-specific validation
 may happen afterward. A guard does not prevent other access to the database;
 use database permissions for a stronger read-only boundary.
+An interactive host can use this callback to request confirmation, but must
+implement its own prompt and cancellation handling.
+
+For a future console integration, keep a session handle while registering a
+guarded clone on the engine. The same guarded backend exposes completion
+metadata, and Rhai's print handler receives `describe` output:
+
+```rust,ignore
+let session = Arc::new(backend.session());
+let guarded = db::guard_mutations(session.clone(), move |model, mutation| {
+    host_confirm(model, mutation) // return an error on denial or cancellation
+});
+let names = guarded.model_names()?;
+db::register(&mut engine, guarded)?;
+// Run multiple evaluations on engine; before an exit that bypasses Drop:
+session.rollback_if_open()?;
+```
+
+The host provides `host_confirm`, printing, completion and exit handling.
+This crate does not depend on a console, and actual REPL integration has not
+been verified.
 
 Filters support comparisons, boolean and numeric operators, explicit null
 checks, `coalesce`, and string matching. String containment follows
@@ -99,8 +149,51 @@ remain wildcards. These forms currently require a
 captured string or `()` as the search value, not another field. Unsupported
 field types and functions return errors. Membership in an array uses SQL
 `IN`/`NOT IN`, binds up to 500 elements, and rejects `()` elements; an empty
-array produces false/true respectively. Date/time conversion, lazy relations,
-and transactions are not yet implemented.
+array produces false/true respectively. SeaORM supports date fields as
+`YYYY-MM-DD` strings, including comparisons, inserts, updates and nullable
+results. Invalid dates/timestamps are rejected. SeaORM lowers `.year`,
+`.month`, `.day`, `.hour`, `.minute`, and `.second` on appropriate date/time
+fields for SQLite and PostgreSQL; PostgreSQL execution of these operations
+is not yet verified. PostgreSQL offset timestamp parts are extracted in UTC,
+independent of the database session timezone. Date fields support `.add_days(n)`, `.sub_days(n)`,
+`.add_months(n)`, `.sub_months(n)`, `.add_years(n)` and `.sub_years(n)` with
+integer operands; month and year arithmetic clamps at month end.
+`date_field.diff_days(other_date)` returns the first date minus the second in
+whole calendar days. `diff_months` and `diff_years` return signed whole
+calendar units: the earlier date is advanced with month-end clamping, and
+incomplete units are discarded. Reversing the arguments reverses the sign.
+Timestamps support adding and subtracting years, months,
+days, hours, minutes, and seconds; `diff_days`, `diff_hours`, `diff_minutes`,
+and `diff_seconds` truncate elapsed units toward zero. Timestamp `diff_months`
+and `diff_years` use the same whole-calendar-unit rule, including the UTC time
+and fractional seconds. `.truncate(unit)`
+accepts `year`, `month`, and `day` for dates, and also `hour`, `minute`,
+and `second` for timestamps. Timestamp operations use UTC.
+SQLite returns
+NULL for dates outside its supported range. Date fields also support
+`.format(pattern)`: the supported directives are `%Y`, `%m`, `%d`, and `%%`;
+timestamps also support `%H`, `%M`, and `%S` in UTC. Double quotes,
+backslashes, control characters, and other directives are rejected.
+`date(value)` and `datetime(value)` validate
+captured ISO strings. `today()` and `now()` use the database's current UTC
+date and timestamp; SQLite's `now()` has millisecond resolution.
+Offset-free timestamps are treated as UTC, and explicit
+offsets are normalized to UTC. Call
+`backend.set_default_timezone("America/New_York")?` before creating sessions
+to interpret offset-free timestamps in an IANA timezone; ambiguous or
+nonexistent local times are rejected. Explicit offsets take precedence.
+`today()` and extracted timestamp parts remain UTC. Other date/time functions
+and lazy relations are not yet implemented.
+SQLite timestamp predicates compare ISO text and integer Unix seconds as
+instants, including fractional seconds, rather than comparing their raw
+representations. Stored offset-free timestamps are assumed UTC. SQLite text
+must use `YYYY-MM-DD[ T]HH:MM[:SS[.fraction]][Z|+/-HH:MM]` within SQLite's
+supported date range; leap seconds and Julian-day values are unsupported.
+Input timestamps finer than nanoseconds are rejected if precision would be
+lost. The conversion prevents ordinary timestamp indexes from serving these
+predicates. Ordering still uses native storage order and requires a consistent,
+strictly comparable representation per column. SeaORM's Chrono values have
+nanosecond precision when reading records.
 
 SeaORM rejects inserts before writing when a model has unsupported result
 fields. Other failures while fetching or converting an inserted record can
@@ -137,12 +230,12 @@ validate key types and query capabilities before issuing a request.
 Date/time expressions are represented for backends that support them, including
 `.year`, `.add_months(1)`, `.diff_days(other)`, `.truncate("day")`,
 `.format("%Y-%m-%d")`, `date(...)`, `datetime(...)`, `today()`, and `now()`.
-Formatting supports `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, and `%%`; backends
-must reject unsupported semantics. Adding or subtracting months or years clamps
+The common formatting subset is `%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, and `%%`;
+backends must reject unsupported semantics. Adding or subtracting months or years clamps
 an out-of-range day to the end of the resulting month. A backend implementing
-date/time parsing must expose a configurable default timezone and reject
-ambiguous or nonexistent local times. In comparisons against date/time fields,
-the backend converts ISO 8601 string parameters according to the field type.
+date/time parsing must convert ISO 8601 string parameters according to the
+field type. SeaORM defaults offset-free timestamps to UTC or a configured IANA
+timezone and rejects ambiguous or nonexistent local times.
 
 The syntax grammar and generated registration live in `src/db/database.ungram`
 and `src/db/database.generated`. Use the graph-based version of

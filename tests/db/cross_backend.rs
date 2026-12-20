@@ -188,12 +188,9 @@ fn exercise_write_state(runtime: &tokio::runtime::Runtime, db: &DatabaseConnecti
 fn exercise_mutation_guard(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
     let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
     backend.register::<users::Entity>("users").unwrap();
-    let guarded = db::guard_mutations(
-        Arc::new(backend),
-        |_, _| Err("database is read-only".into()),
-    );
+    let backend = Arc::new(backend);
     let mut engine = Engine::new();
-    db::register(&mut engine, guarded).unwrap();
+    db::register_read_only_with_limit(&mut engine, backend, 2).unwrap();
     let snapshot = || {
         runtime
             .block_on(
@@ -205,6 +202,8 @@ fn exercise_mutation_guard(runtime: &tokio::runtime::Runtime, db: &DatabaseConne
     };
     let original = snapshot();
     assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann");
+    engine.run("@users::new").unwrap();
+    assert!(engine.run("@users where active").is_err());
     for script in [
         "@users[50] do insert name = \"Eve\", age = 20, active = true",
         "@users[42] do update age = 99",
@@ -784,6 +783,48 @@ fn with_postgres(test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection)
     }
 }
 
+fn exercise_transactions(db: DatabaseConnection) {
+    let mut backend = SeaOrmBackend::new(db).unwrap();
+    backend.register::<users::Entity>("users").unwrap();
+    let session = Arc::new(backend.session());
+    let mut engine = Engine::new();
+    db::register(&mut engine, session.clone()).unwrap();
+
+    engine
+        .run("@>begin; @users[42] do update age = 31")
+        .unwrap();
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 31);
+    engine.run("@>rollback").unwrap();
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 30);
+    assert!(engine
+        .run("@>transaction { @users[42] do update age = 32; throw \"stop\"; }")
+        .is_err());
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 30);
+    engine
+        .run("@>transaction { @users[42] do update age = 33; }")
+        .unwrap();
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 33);
+    engine
+        .run("@>begin; @users[42] do update age = 34")
+        .unwrap();
+    drop(engine);
+    drop(session);
+    let mut observer = Engine::new();
+    db::register(&mut observer, Arc::new(backend.session())).unwrap();
+    assert_eq!(observer.eval::<i64>("@users[42].age").unwrap(), 33);
+}
+
+#[test]
+fn sqlite_transactions() {
+    with_sqlite(|_, db| exercise_transactions(db));
+}
+
+#[test]
+#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
+fn postgres_transactions() {
+    with_postgres(|_, db| exercise_transactions(db));
+}
+
 #[test]
 fn sqlite_cross_backend_contract() {
     with_sqlite(|_, db| exercise(db, false));
@@ -828,6 +869,18 @@ fn sqlite_concurrent_updates() {
 #[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
 fn postgres_cross_backend_contract() {
     with_postgres(|_, db| exercise(db, true));
+}
+
+#[test]
+#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
+fn postgres_iso_date_time_reads_and_writes() {
+    with_postgres(super::sea_orm::exercise_date_time_fields);
+}
+
+#[test]
+#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
+fn postgres_configured_timezone() {
+    with_postgres(super::sea_orm::exercise_configured_timezone);
 }
 
 #[test]
