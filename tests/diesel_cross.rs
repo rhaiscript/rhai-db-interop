@@ -1080,6 +1080,23 @@ mod mysql {
 
     #[test]
     #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_unchanged_update_counts_matched_rows() {
+        with_mysql(|_, db| {
+            let mut backend = SeaOrmBackend::new(db).unwrap();
+            backend.register::<users::Entity>("users").unwrap();
+            let mut engine = Engine::new();
+            db::register(&mut engine, Arc::new(backend)).unwrap();
+            assert_eq!(
+                engine
+                    .eval::<i64>("@users[42] do update age = age")
+                    .unwrap(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
     fn mysql_write_state() {
         with_mysql(|runtime, db| exercise_write_state(runtime, &db));
     }
