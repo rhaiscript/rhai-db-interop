@@ -49,7 +49,7 @@ let minimum = 18;
 @users where name like "Ann%"            // SQL pattern
 @users where search in name              // substring
 @users where email == ()                 // IS NULL
-@users where coalesce(email, "-") == "-"
+@users where (email ?? "-") == "-"      // COALESCE; coalesce(email, "-") also works
 @users where lower(name) == "ann"
 @users where name.len > 3                // zero-arg functions as properties
 @users where (if age >= 18 { "adult" } else { "minor" }) == "adult"   // CASE WHEN
@@ -68,15 +68,16 @@ let minimum = 18;
 
 ### Functions
 
-Zero-argument functions work as properties (`name.len`); others as methods (`name.replace("a", "b")`)
-or calls (`lower(name)`).
+Every function can be written as a call (`lower(name)`) or a method (`name.lower()`,
+`name.replace("a", "b")`); zero-argument functions can also be properties (`name.lower`, `name.len`).
+All forms are equivalent and produce the same SQL.
 
 | Kind | Functions |
 |---|---|
 | Text | `len`, `upper`, `lower`, `trim`, `concat`, `substring(start[, len])` (1-based), `replace(from, to)`, `+` |
 | Matching | `contains`, `starts_with`, `ends_with` (literal; `%` and `_` are not wildcards), `like` (raw SQL pattern) |
 | Numeric | `abs`, `sign`, `round([digits])`, `floor`, `ceil`, `+ - * / %` |
-| Null | `coalesce(a, b, ...)`, `a ?? b`, `== ()`, `!= ()` |
+| Null | `a ?? b` (or `coalesce(a, b, ...)`), `== ()`, `!= ()` |
 
 - Arithmetic, rounding and division by zero follow the database.
 - Matching needs a string (or `()`) as the search value, not another column.
@@ -205,7 +206,7 @@ Prints fields, types, key order and known nullability/defaults via `print`, and 
 | `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT` | Dedupe or combine in Rhai. A `distinct field` shape returning an array of values is a possible future addition |
 | Subqueries (`IN (SELECT ...)`, scalar subqueries) | Run one read, pass the result as a variable |
 | `CASE WHEN` | Supported as `if`/`else` expressions; see section 4 |
-| `CAST` | Use `coalesce`, `??`, or convert in Rhai |
+| `CAST` | Use `??`, `coalesce`, or convert in Rhai |
 | `BETWEEN` | Write `age >= a && age <= b` |
 | Ordering by expressions, `NULLS FIRST/LAST` | Order by fields only |
 | `INSERT ... SELECT`, `RETURNING` clauses | Insert returns the stored record |
