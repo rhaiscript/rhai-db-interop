@@ -1,0 +1,212 @@
+# Syntax tutorial
+
+Examples assume a registered backend ([SeaORM](sea-orm.md), [SQLx](sqlx.md), [Diesel](diesel.md))
+with `users` (`id`, `name`, `age`, `active`, nullable `email`) and `orders` (key: `account`, `id`).
+
+## 1. Overview
+
+Every expression is `@model` followed by one of:
+
+| Form | Meaning |
+|---|---|
+| `[key]`, `.key` | one record by primary key |
+| `where expr`, `::all` | many records |
+| `order`, `offset`, `limit`/`first`/`last`/`tail`/`count`/`exists` | shape a read |
+| `::new` | in-memory draft |
+| `do insert` / `do update` / `do delete` | write |
+| `describe` | model metadata |
+| `@>begin` … `@>transaction {}` | transactions |
+
+Records are maps; multi-row reads return arrays of maps. A bare `@users` is invalid.
+
+## 2. Lookup
+
+```rhai
+@users[42]            // map; error if missing
+@users[42].email      // property access on the result
+@users.alice          // string key "alice" (single-field keys only)
+@orders["acme", 42]   // composite key, declared order
+```
+
+## 3. Select rows
+
+```rhai
+@users::all
+@users where active
+@users where active && age > 30
+```
+
+Capped at 100 rows by default; exceeding it is an error (`register_with_limit` changes it).
+
+## 4. Filters
+
+```rhai
+let minimum = 18;
+@users where age > minimum               // variables become bound values
+@users where age in [18, 30]             // IN
+@users where name like "Ann%"            // SQL pattern
+@users where search in name              // substring
+@users where email == ()                 // IS NULL
+@users where coalesce(email, "-") == "-"
+@users where lower(name) == "ann"
+@users where name.len > 3                // zero-arg functions as properties
+@users where (if age >= 18 { "adult" } else { "minor" }) == "adult"   // CASE WHEN
+@users[42] do update age = if age > 30 { age - 10 } else { age }
+```
+
+`if` expressions become `CASE WHEN`; `else if` chains add arms, and a missing `else` yields
+`NULL`. Each branch must be a single expression. Constant conditions are folded (`if true { a }`
+becomes `a`), as are constant `??` operands (`() ?? age` becomes `age`).
+
+A name that is both a column and a variable is an error. `where true` is rejected; use `::all`.
+Column-free subexpressions (`minimum * 2`) are evaluated once in Rhai and bound as values.
+
+### Functions
+
+Zero-argument functions work as properties (`name.len`); others as methods (`name.replace("a", "b")`)
+or calls (`lower(name)`).
+
+| Kind | Functions |
+|---|---|
+| Text | `len`, `upper`, `lower`, `trim`, `concat`, `substring(start[, len])` (1-based), `replace(from, to)`, `+` |
+| Matching | `contains`, `starts_with`, `ends_with` (literal; `%` and `_` are not wildcards), `like` (raw SQL pattern) |
+| Numeric | `abs`, `sign`, `round([digits])`, `floor`, `ceil`, `+ - * / %` |
+| Null | `coalesce(a, b, ...)`, `a ?? b`, `== ()`, `!= ()` |
+
+Arithmetic, rounding and division by zero follow the database. Matching needs a string (or `()`)
+as the search value, not another column.
+
+### Dates and times
+
+Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601 (offset-free means UTC).
+
+```rhai
+@orders where due.year == 2025
+@orders where due < today().add_days(7)
+@orders where created.diff_days(shipped) > 3
+@orders where created.truncate("month") == date("2025-01-01")
+@orders where created.format("%Y-%m") == "2025-01"
+```
+
+| Operation | Forms |
+|---|---|
+| Parts | `.year` `.month` `.day` (+ `.hour` `.minute` `.second` for timestamps) |
+| Arithmetic | `.add_days(n)`, `.sub_months(n)`, ... for years, months, days (+ hours, minutes, seconds) |
+| Difference | `.diff_days(other)`, `.diff_months(other)`, `.diff_years(other)` (+ hours, minutes, seconds) |
+| Other | `.truncate(unit)`, `.format(pattern)` (`%Y %m %d %H %M %S %%`) |
+| Constructors | `date(str)`, `datetime(str)`, `today()`, `now()` |
+
+Month and year arithmetic clamps to month end. Set a time zone for offset-free input with
+`backend.set_default_timezone("America/New_York")`. See the [reference](reference.md) for details.
+
+## 5. Order, offset, shape
+
+```rhai
+@users where active order -age limit 10
+@users where active order age desc, name asc limit 10
+@users::all order name offset 20 limit 10
+@users where active first                // record or ()
+@users where active count                // number
+@users where age > 65 exists             // bool
+@users::all tail 5
+@users order -age limit 3                // ::all optional here
+```
+
+Use `+`/`-` or `asc`/`desc` per field, not both. The key breaks ties.
+
+## 6. Drafts and inserts
+
+```rhai
+let draft = @users::new;
+draft.name = "Ann";
+draft.age = 30;
+let saved = @users do insert => draft;   // returns the stored record
+
+@users do insert name = "Ann", age = 30
+@users[42] do insert name = "Bea"        // explicit key
+```
+
+Omitted fields use database defaults.
+
+## 7. Updates
+
+```rhai
+@users[42] do update age = age + 1
+@users[42] do update age += 1            // += -= *= /= %=
+@users where active do update age += 1
+@users[42] do update => #{ name: "Ann B" }
+@users::all do update active = true
+```
+
+Updates are atomic in the database. No order/offset/limit on writes.
+
+## 8. Deletes
+
+```rhai
+@users[42] do delete
+@users where age < 18 do delete
+@users::all do delete
+```
+
+## 9. Describe
+
+```rhai
+@users describe
+```
+
+Prints fields, types, key order and known nullability/defaults via `print`; returns `()`.
+
+## 10. Transactions
+
+```rhai
+@>begin
+@accounts[1] do update balance -= 100
+@accounts[2] do update balance += 100
+@>commit                                 // or @>rollback
+
+@>transaction {                          // rolls back on error
+    @accounts[1] do update balance -= 100;
+    @accounts[2] do update balance += 100;
+}
+```
+
+Standalone commands autocommit. Use one `backend.session()` per console.
+
+## 11. Safety
+
+- Writes to all rows need `::all`; reads are capped.
+- `register_read_only` rejects mutations.
+- `guard_mutations(backend, |model, mutation| ...)` vetoes or confirms writes.
+- Guards are not a security boundary; use database permissions.
+
+## 12. What is not supported
+
+Reads always return the entire record as a map, so there is no column list: take what you need
+in Rhai (`@users[42].email`, or `.map(|u| u.name)` on an array result).
+
+| Not supported | Notes |
+|---|---|
+| Calculated columns, column aliases | Compute in Rhai after the read |
+| `GROUP BY`, aggregates (`sum`, `avg`, ...) | Only `count` and `exists` |
+| Joins, relations (`with`), lazy relations | Planned |
+| `HAVING`, window functions, CTEs (`WITH`) | Not available |
+| `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT` | Dedupe or combine in Rhai. A `distinct field` shape returning an array of values is a possible future addition |
+| Subqueries (`IN (SELECT ...)`, scalar subqueries) | Run one read, pass the result as a variable |
+| `CASE WHEN` | Supported as `if`/`else` expressions; see section 4 |
+| `CAST` | Use `coalesce`, `??`, or convert in Rhai |
+| `BETWEEN` | Write `age >= a && age <= b` |
+| Ordering by expressions, `NULLS FIRST/LAST` | Order by fields only |
+| `INSERT ... SELECT`, `RETURNING` clauses | Insert returns the stored record |
+| Multi-table `UPDATE`/`DELETE` | Single model per statement |
+| DDL (`CREATE`, `ALTER`, `DROP`), `TRUNCATE` | Out of scope; use migrations |
+| Raw SQL, stored procedures, locking (`FOR UPDATE`) | Not exposed |
+| Upsert, bulk insert | Deferred |
+| Nested transactions, savepoints | Rejected |
+| Named connections | One pool per backend |
+| Built-in confirmation prompts | The host implements them via `guard_mutations` |
+| Unfiltered writes without `::all`; `where true` | Rejected by design |
+| Unlimited result arrays | Capped (default 100) |
+
+Unsupported field types, functions and backend capabilities return an explicit error.
+
+Next: [reference](reference.md).
