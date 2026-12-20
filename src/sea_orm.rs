@@ -6,8 +6,10 @@
 //! Only the scalar types and functions implemented below are currently
 //! supported; other requests return errors rather than being filtered in memory.
 
-#[cfg(not(any(feature = "db-sqlite", feature = "db-postgres")))]
-compile_error!("`db-sea-orm` requires the `db-sqlite` and/or `db-postgres` feature");
+#[cfg(not(any(feature = "db-sqlite", feature = "db-postgres", feature = "db-mysql")))]
+compile_error!(
+    "`db-sea-orm` requires a database feature: `db-sqlite`, `db-postgres` or `db-mysql`"
+);
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -1129,51 +1131,46 @@ mod tests {
     }
 
     #[test]
-    fn mysql_date_time_operations_report_unsupported() {
-        let cases = [
-            (
+    fn mysql_date_time_operations_render_native_functions() {
+        let render = |function, arguments| {
+            let condition = Condition::Function {
+                function,
+                arguments,
+            };
+            Query::select()
+                .expr(
+                    expression::<Entity>(&condition, None, DatabaseBackend::MySql, chrono_tz::UTC)
+                        .unwrap(),
+                )
+                .to_string(MysqlQueryBuilder)
+        };
+        assert_eq!(
+            render(
                 Function::DatePart(DateUnit::Year),
-                vec![Condition::Field("due_date".into())],
+                vec![Condition::Field("due_date".into())]
             ),
-            (
+            "SELECT CAST(year(`numbers`.`due_date`) AS SIGNED)"
+        );
+        assert_eq!(
+            render(
                 Function::DateAdd(DateUnit::Month),
                 vec![
                     Condition::Field("happened_at".into()),
                     Condition::Value(1_i64.into()),
                 ],
             ),
-            (
-                Function::DateDifference(DateUnit::Year),
-                vec![
-                    Condition::Field("due_date".into()),
-                    Condition::Field("due_date".into()),
-                ],
-            ),
-            (
-                Function::DateTruncate,
-                vec![
-                    Condition::Field("happened_at".into()),
-                    Condition::Value("day".into()),
-                ],
-            ),
-            (
+            "SELECT DATE_ADD(`numbers`.`happened_at`, INTERVAL 1 MONTH)"
+        );
+        assert_eq!(
+            render(
                 Function::DateFormat,
                 vec![
-                    Condition::Field("due_date".into()),
-                    Condition::Value("%Y".into()),
+                    Condition::Field("happened_at".into()),
+                    Condition::Value("%H:%M".into()),
                 ],
             ),
-        ];
-        for (function, arguments) in cases {
-            let condition = Condition::Function {
-                function,
-                arguments,
-            };
-            let error =
-                expression::<Entity>(&condition, None, DatabaseBackend::MySql, chrono_tz::UTC)
-                    .unwrap_err();
-            assert!(error.contains("unsupported"), "{function:?}: {error}");
-        }
+            "SELECT DATE_FORMAT(`numbers`.`happened_at`, '%H:%i')"
+        );
     }
 
     #[test]
@@ -1196,7 +1193,7 @@ mod tests {
         );
         assert_eq!(
             render(DatabaseBackend::MySql).to_string(MysqlQueryBuilder),
-            "SELECT ROUND(`numbers`.`amount`, 2)"
+            "SELECT CAST(ROUND(CAST(`numbers`.`amount` AS DECIMAL(65,30)), 2) AS DOUBLE)"
         );
         assert_eq!(
             render(DatabaseBackend::Sqlite).to_string(SqliteQueryBuilder),

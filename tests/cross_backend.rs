@@ -369,7 +369,11 @@ fn exercise_post_insert_failure(
 fn exercise_foreign_key_failure(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
     runtime
         .block_on(db.execute_unprepared(
-            "CREATE TABLE user_refs (user_id INTEGER NOT NULL REFERENCES users(id))",
+            if db.get_database_backend() == sea_orm::DatabaseBackend::MySql {
+                "CREATE TABLE user_refs (user_id INTEGER NOT NULL, FOREIGN KEY (user_id) REFERENCES users(id))"
+            } else {
+                "CREATE TABLE user_refs (user_id INTEGER NOT NULL REFERENCES users(id))"
+            },
         ))
         .unwrap();
     runtime
@@ -442,6 +446,7 @@ fn exercise_concurrent_updates(runtime: &tokio::runtime::Runtime, db: &DatabaseC
 }
 
 fn exercise(db: DatabaseConnection, postgres: bool) {
+    let is_mysql = db.get_database_backend() == sea_orm::DatabaseBackend::MySql;
     let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
     backend.register::<users::Entity>("users").unwrap();
     backend.register::<numbers::Entity>("numbers").unwrap();
@@ -712,7 +717,8 @@ fn exercise(db: DatabaseConnection, postgres: bool) {
             .unwrap(),
         4
     );
-    if postgres {
+    // MySQL takes a 64-bit start.
+    if postgres && !is_mysql {
         assert!(engine
             .run("@users where name.substring(2147483648) == \"\"")
             .is_err());
@@ -780,6 +786,75 @@ fn with_postgres(test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection)
         .unwrap();
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(feature = "db-mysql")]
+fn with_mysql(test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection)) {
+    with_mysql_schema(true, test);
+}
+
+// A database without the shared tables.
+#[cfg(feature = "db-mysql")]
+fn with_mysql_empty(test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection)) {
+    with_mysql_schema(false, test);
+}
+
+#[cfg(feature = "db-mysql")]
+fn with_mysql_schema(
+    populated: bool,
+    test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection),
+) {
+    let url = std::env::var("RHAI_TEST_MYSQL_URL")
+        .expect("set RHAI_TEST_MYSQL_URL to a dedicated test server");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let admin = runtime.block_on(Database::connect(&url)).unwrap();
+    let schema = format!(
+        "rhai_db_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    runtime
+        .block_on(admin.execute_unprepared(&format!("CREATE DATABASE {schema}")))
+        .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (server, _) = url.rsplit_once('/').unwrap();
+        let db = runtime
+            .block_on(Database::connect(ConnectOptions::new(format!(
+                "{server}/{schema}"
+            ))))
+            .unwrap();
+        if populated {
+            runtime.block_on(populate_mysql(&db));
+        }
+        test(&runtime, db);
+    }));
+    runtime
+        .block_on(admin.execute_unprepared(&format!("DROP DATABASE {schema}")))
+        .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(feature = "db-mysql")]
+async fn populate_mysql(db: &DatabaseConnection) {
+    for sql in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR(255) NOT NULL, age INTEGER NOT NULL CHECK (age >= 0), active BOOLEAN NOT NULL, email VARCHAR(255) DEFAULT 'default@example.test')",
+        "INSERT INTO users VALUES (42, 'Ann', 30, TRUE, NULL), (43, 'Bea', 18, TRUE, 'bea@example.test'), (44, 'Cal', 12, FALSE, NULL), (45, 'A%_!', 20, TRUE, NULL)",
+        "CREATE TABLE orders (account VARCHAR(255) NOT NULL, id INTEGER NOT NULL, status VARCHAR(255) NOT NULL, PRIMARY KEY (account, id))",
+        "INSERT INTO orders VALUES ('acme', 1, 'ready'), ('acme', 2, 'pending'), ('beta', 1, 'ready')",
+        "CREATE TABLE numbers (id INTEGER PRIMARY KEY, amount DOUBLE)",
+        "INSERT INTO numbers VALUES (1, 2.45), (2, -2.45), (3, 0), (4, NULL)",
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload BLOB)",
+    ] {
+        db.execute_unprepared(sql).await.unwrap();
     }
 }
 
@@ -1065,4 +1140,63 @@ fn postgres_pool_cross_runtime_control() {
             eprintln!("direct SeaORM writes reported errors without changing the row: {errors:?}");
         }
     });
+}
+
+#[cfg(feature = "db-mysql")]
+mod mysql {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_transactions() {
+        with_mysql(|_, db| exercise_transactions(db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_write_state() {
+        with_mysql(|runtime, db| exercise_write_state(runtime, &db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_mutation_guard() {
+        with_mysql(|runtime, db| exercise_mutation_guard(runtime, &db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_read_state() {
+        with_mysql(|runtime, db| exercise_read_state(runtime, &db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_script_state() {
+        with_mysql(|runtime, db| exercise_script_state(runtime, &db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_foreign_key_failure() {
+        with_mysql(|runtime, db| exercise_foreign_key_failure(runtime, &db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_concurrent_updates() {
+        with_mysql(|runtime, db| exercise_concurrent_updates(runtime, &db));
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_date_time() {
+        with_mysql_empty(super::super::sea_orm::exercise_mysql_date_time);
+    }
+
+    #[test]
+    #[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test server"]
+    fn mysql_cross_backend_contract() {
+        with_mysql(|_, db| exercise(db, true));
+    }
 }
