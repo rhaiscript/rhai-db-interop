@@ -78,6 +78,7 @@ All forms are equivalent and produce the same SQL.
 | Matching | `contains`, `starts_with`, `ends_with` (literal; `%` and `_` are not wildcards), `like` (raw SQL pattern) |
 | Numeric | `abs`, `sign`, `round([digits])`, `floor`, `ceil`, `+ - * / %` |
 | Null | `a ?? b` (or `coalesce(a, b, ...)`), `== ()`, `!= ()` |
+| Array fields (PostgreSQL) | `x in tags` / `x !in tags` (or `tags.contains(x)`), `tags.len` |
 
 - Arithmetic, rounding and division by zero follow the database.
 - Matching needs a string (or `()`) as the search value, not another column.
@@ -199,6 +200,8 @@ Prints fields, types, key order and known nullability/defaults via `print`, and 
 
 | Not supported | Notes |
 |---|---|
+| Array fields on SQLite and MySQL | PostgreSQL only; other backends have no array type. Store a JSON string instead |
+| Filtering inside JSON documents | JSON fields are read and written as text; parse in Rhai with `parse_json` |
 | Calculated columns, column aliases | Compute in Rhai after the read |
 | `GROUP BY`, aggregates (`sum`, `avg`, ...) | Only `count` and `exists` |
 | Joins, relations (`with`), lazy relations | Planned |

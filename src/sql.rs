@@ -8,8 +8,8 @@ use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZ
 use chrono_tz::Tz;
 use rhai::Dynamic;
 use sea_query::{
-    Alias, BinOper, ColumnRef, ColumnType, Expr, ExprTrait, Func, LikeExpr, Query as SqlQuery,
-    Value,
+    Alias, ArrayType, BinOper, ColumnRef, ColumnType, Expr, ExprTrait, Func, LikeExpr,
+    Query as SqlQuery, Value,
 };
 
 use super::{Condition, DateUnit, FieldType, Function, Operator};
@@ -52,6 +52,7 @@ pub(crate) fn common_type(column: &ColumnType) -> FieldType {
         ColumnType::TimestampWithTimeZone => FieldType::DateTimeWithOffset,
         ColumnType::Uuid => FieldType::Uuid,
         ColumnType::Json | ColumnType::JsonBinary => FieldType::Json,
+        ColumnType::Array(_) => FieldType::Array,
         _ => FieldType::Other,
     }
 }
@@ -826,6 +827,26 @@ pub(crate) fn expression(
             }
             Function::Contains | Function::StartsWith | Function::EndsWith | Function::Like => {
                 match arguments.as_slice() {
+                    [Condition::Field(name), Condition::Value(needle)]
+                        if matches!(cols.column_type(name)?, ColumnType::Array(_)) =>
+                    {
+                        let ColumnType::Array(element) = cols.column_type(name)? else {
+                            unreachable!()
+                        };
+                        if *function != Function::Contains || dialect != Dialect::Postgres {
+                            return Err("array fields only support membership on PostgreSQL".into());
+                        }
+                        if needle.is_unit() {
+                            return Err(
+                                "array membership cannot search for (); use an explicit null check"
+                                    .into(),
+                            );
+                        }
+                        let member = Expr::val(sql_value(needle, Some(&element), timezone)?);
+                        Ok(member
+                            .eq(Func::cust(Alias::new("ANY"))
+                                .arg(Expr::col(cols.column_ref(name)?))))
+                    }
                     [haystack, Condition::Value(needle)] => {
                         let is_text = match haystack {
                             Condition::Value(value) => value.is_string() || value.is_unit(),
@@ -931,6 +952,16 @@ pub(crate) fn expression(
                 let [argument] = arguments.as_slice() else {
                     return Err(format!("invalid argument count for {function:?}"));
                 };
+                if *function == Function::Length
+                    && field_type(cols, argument)?
+                        .is_some_and(|ty| matches!(ty, ColumnType::Array(_)))
+                {
+                    if dialect != Dialect::Postgres {
+                        return Err("array fields are only supported on PostgreSQL".into());
+                    }
+                    let argument = expression(cols, argument, None, dialect, timezone)?;
+                    return Ok(Func::cust(Alias::new("cardinality")).arg(argument).into());
+                }
                 validate_text(cols, argument)?;
                 let argument = expression(cols, argument, None, dialect, timezone)?;
                 Ok(match function {
@@ -1674,6 +1705,8 @@ pub(crate) fn sql_value(
             Some(ColumnType::Char(_) | ColumnType::String(_) | ColumnType::Text) => {
                 Ok(Value::String(None))
             }
+            Some(ColumnType::Json | ColumnType::JsonBinary) => Ok(Value::Json(None)),
+            Some(ColumnType::Array(element)) => Ok(Value::Array(array_type(element)?, None)),
             None => Ok(Value::String(None)),
             _ => Err("unsupported null parameter type".into()),
         };
@@ -1742,6 +1775,28 @@ pub(crate) fn sql_value(
         {
             Value::String(Some(value.clone_cast::<String>()))
         }
+        Some(ColumnType::Json | ColumnType::JsonBinary) => {
+            if !value.is_string() {
+                return Err("expected a JSON string".into());
+            }
+            let json = serde_json::from_str::<serde_json::Value>(&value.clone_cast::<String>())
+                .map_err(|error| format!("invalid JSON: {error}"))?;
+            Value::Json(Some(Box::new(json)))
+        }
+        Some(ColumnType::Array(element)) => {
+            let items = value
+                .clone()
+                .try_cast::<rhai::Array>()
+                .ok_or("expected an array")?;
+            let mut values = Vec::with_capacity(items.len());
+            for item in &items {
+                if item.is_unit() {
+                    return Err("database arrays cannot contain ()".into());
+                }
+                values.push(sql_value(item, Some(element), timezone)?);
+            }
+            Value::Array(array_type(element)?, Some(Box::new(values)))
+        }
         Some(ty) => return Err(format!("unsupported value for database field type {ty:?}")),
         None if value.is_string() => Value::String(Some(value.clone_cast::<String>())),
         None if value.is_bool() => {
@@ -1760,6 +1815,26 @@ pub(crate) fn sql_value(
             ))
         }
     })
+}
+
+/// The element type of a supported array column.
+fn array_type(element: &ColumnType) -> Result<ArrayType, String> {
+    Ok(match element {
+        ColumnType::Boolean => ArrayType::Bool,
+        ColumnType::TinyInteger => ArrayType::TinyInt,
+        ColumnType::SmallInteger => ArrayType::SmallInt,
+        ColumnType::Integer => ArrayType::Int,
+        ColumnType::BigInteger => ArrayType::BigInt,
+        ColumnType::Float => ArrayType::Float,
+        ColumnType::Double => ArrayType::Double,
+        ColumnType::Char(_) | ColumnType::String(_) | ColumnType::Text => ArrayType::String,
+        _ => return Err(format!("unsupported array element type {element:?}")),
+    })
+}
+
+/// Whether an array column's element type is supported.
+pub(crate) fn is_supported_array(column: &ColumnType) -> bool {
+    matches!(column, ColumnType::Array(element) if array_type(element).is_ok())
 }
 
 pub(crate) fn parse_iso_datetime(
@@ -1844,6 +1919,16 @@ pub(crate) fn value_to_dynamic(value: Value, name: &str) -> Result<Dynamic, Stri
             .map(|datetime| Dynamic::from(datetime.to_rfc3339()))
             .unwrap_or(Dynamic::UNIT),
         Value::Char(value) => value.map(Dynamic::from).unwrap_or(Dynamic::UNIT),
+        Value::Json(value) => value
+            .map(|json| Dynamic::from(json.to_string()))
+            .unwrap_or(Dynamic::UNIT),
+        Value::Array(_, Some(values)) => Dynamic::from_array(
+            values
+                .into_iter()
+                .map(|item| value_to_dynamic(item, name))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Array(_, None) => Dynamic::UNIT,
         _ => return Err(format!("unsupported value in field `{name}`")),
     })
 }

@@ -907,6 +907,19 @@ alternative to static `register_read_only`), `confirm_mutations` with
 actual REPL wiring, REPL testing, backend-failure and rollback workflow tests
 through a console, and the Rails-console ergonomics comparison.
 
+## JSON and array fields
+
+- JSON columns are exchanged as text on all adapters and databases: reads return
+  the normalized document string, writes accept a string validated with
+  `serde_json` and bound as a JSON value (`jsonb` on PostgreSQL).
+- PostgreSQL array columns (`ColumnType::Array` of boolean, small/int/big
+  integer, float, double or text) map to Rhai arrays on read and write in all
+  three adapters. Filters support `x in col` / `col.contains(x)` as
+  `x = ANY(col)` and `col.len`/`col.length` as `cardinality(col)`. Other
+  dialects reject array fields before any request. No other array operators.
+- Tests: `tests/array_json.rs`, `tests/sqlx_array_json.rs`,
+  `tests/diesel_array_json.rs` (PostgreSQL and MySQL cases are `#[ignore]`).
+
 ## Deferred and open
 
 - Deferred: upsert, bulk insert, savepoints, and named connections.

@@ -176,6 +176,9 @@ fn sqlite_value(
             row.try_get::<Option<DateTime<FixedOffset>>, _>(name),
             name,
         )?),
+        ColumnType::Json | ColumnType::JsonBinary => Value::Json(
+            decode(row.try_get::<Option<serde_json::Value>, _>(name), name)?.map(Box::new),
+        ),
         _ => return Err(format!("unsupported SQLx result type for field `{name}`")),
     })
 }
@@ -207,6 +210,45 @@ fn postgres_value(
             decode(row.try_get::<Option<PgDateTime<Utc>>, _>(name), name)?
                 .map(|datetime| datetime.fixed_offset()),
         ),
+        ColumnType::Json | ColumnType::JsonBinary => Value::Json(
+            decode(row.try_get::<Option<serde_json::Value>, _>(name), name)?.map(Box::new),
+        ),
+        ColumnType::Array(element) => postgres_array(row, name, element)?,
+        _ => return Err(format!("unsupported SQLx result type for field `{name}`")),
+    })
+}
+
+#[cfg(feature = "db-postgres")]
+fn postgres_array(
+    row: &sqlx::postgres::PgRow,
+    name: &str,
+    element: &ColumnType,
+) -> Result<Value, String> {
+    macro_rules! array {
+        ($ty:ty, $kind:ident, $variant:ident) => {
+            Value::Array(
+                sea_query::ArrayType::$kind,
+                decode(row.try_get::<Option<Vec<$ty>>, _>(name), name)?.map(|items| {
+                    Box::new(
+                        items
+                            .into_iter()
+                            .map(|item| Value::$variant(Some(item)))
+                            .collect(),
+                    )
+                }),
+            )
+        };
+    }
+    Ok(match element {
+        ColumnType::Boolean => array!(bool, Bool, Bool),
+        ColumnType::SmallInteger => array!(i16, SmallInt, SmallInt),
+        ColumnType::Integer => array!(i32, Int, Int),
+        ColumnType::BigInteger => array!(i64, BigInt, BigInt),
+        ColumnType::Float => array!(f32, Float, Float),
+        ColumnType::Double => array!(f64, Double, Double),
+        ColumnType::Char(_) | ColumnType::String(_) | ColumnType::Text => {
+            array!(String, String, String)
+        }
         _ => return Err(format!("unsupported SQLx result type for field `{name}`")),
     })
 }
@@ -234,6 +276,9 @@ fn mysql_value(row: &sqlx::mysql::MySqlRow, name: &str, ty: &ColumnType) -> Resu
         ColumnType::DateTime | ColumnType::Timestamp => {
             Value::ChronoDateTime(decode(row.try_get::<Option<NaiveDateTime>, _>(name), name)?)
         }
+        ColumnType::Json | ColumnType::JsonBinary => Value::Json(
+            decode(row.try_get::<Option<serde_json::Value>, _>(name), name)?.map(Box::new),
+        ),
         _ => return Err(format!("unsupported SQLx result type for field `{name}`")),
     })
 }

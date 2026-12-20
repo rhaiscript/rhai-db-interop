@@ -75,5 +75,7 @@ Same API as the [SeaORM guide](sea-orm.md#5-sessions-and-transactions): `backend
 
 ## Notes
 
+- JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
+- PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
 - Diesel pools have no explicit close; dropping releases connections.
 - Syntax: [tutorial](syntax-tutorial.md). Semantics: [reference](reference.md).

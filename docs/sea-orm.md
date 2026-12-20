@@ -56,6 +56,8 @@ db::register(&mut engine, Arc::new(backend))?;
 - The first argument is the script-facing name; duplicates are rejected.
 - Entities need 1–16 key fields.
 - Models with unsupported result field types reject inserts before writing.
+- JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
+- PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
 
 Variants: `db::register_with_limit` (row cap), `db::register_read_only`.
 

@@ -173,6 +173,9 @@ impl SqlTable {
                 | ColumnType::BigUnsigned => dialect != Dialect::Postgres,
                 // MySQL has no time zone aware column type.
                 ColumnType::TimestampWithTimeZone => dialect != Dialect::MySql,
+                ty @ ColumnType::Array(_) => {
+                    dialect == Dialect::Postgres && sql::is_supported_array(ty)
+                }
                 ty => matches!(
                     sql::common_type(ty),
                     FieldType::Boolean
@@ -182,6 +185,7 @@ impl SqlTable {
                         | FieldType::Date
                         | FieldType::DateTime
                         | FieldType::DateTimeWithOffset
+                        | FieldType::Json
                 ),
             };
             if !supported {
