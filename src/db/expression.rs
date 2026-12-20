@@ -1,0 +1,673 @@
+//! Translate captured Rhai filter ASTs into backend-neutral conditions.
+//!
+//! The walker resolves fields and captures variables into a preorder sequence.
+//! A second pass reconstructs the condition tree from node depths. This keeps
+//! backend-dependent SQL generation separate from Rhai name resolution.
+
+use rhai::{ASTFlags, ASTNode, EvalAltResult, EvalContext, Expr, Expression, Token};
+
+use super::{Condition, DateUnit, Function, Model, Operator, MAX_MEMBERSHIP_VALUES};
+
+// A literal-unit flag must survive until its parent comparison is built:
+// `field == ()`/`field != ()` differ from comparisons to a unit variable.
+enum Resolved {
+    Value(Condition, bool),
+    Operator(Operator),
+    Not,
+    Negate,
+    Positive,
+    Function(Function),
+    Membership,
+    Method(Function, bool),
+    Arguments,
+}
+
+// Arity includes the receiver for method and property syntax.
+struct FunctionSpec {
+    name: &'static str,
+    function: Function,
+    min_args: usize,
+    max_args: usize,
+}
+
+const FUNCTIONS: &[FunctionSpec] = &[
+    FunctionSpec {
+        name: "len",
+        function: Function::Length,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "length",
+        function: Function::Length,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "concat",
+        function: Function::Concat,
+        min_args: 2,
+        max_args: usize::MAX,
+    },
+    FunctionSpec {
+        name: "upper",
+        function: Function::Upper,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "to_upper",
+        function: Function::Upper,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "lower",
+        function: Function::Lower,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "to_lower",
+        function: Function::Lower,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "trim",
+        function: Function::Trim,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "substring",
+        function: Function::Substring,
+        min_args: 2,
+        max_args: 3,
+    },
+    FunctionSpec {
+        name: "replace",
+        function: Function::Replace,
+        min_args: 3,
+        max_args: 3,
+    },
+    FunctionSpec {
+        name: "contains",
+        function: Function::Contains,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "starts_with",
+        function: Function::StartsWith,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "ends_with",
+        function: Function::EndsWith,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "like",
+        function: Function::Like,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "round",
+        function: Function::Round,
+        min_args: 1,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "floor",
+        function: Function::Floor,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "ceil",
+        function: Function::Ceil,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "ceiling",
+        function: Function::Ceil,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "abs",
+        function: Function::Abs,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "sign",
+        function: Function::Sign,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "coalesce",
+        function: Function::Coalesce,
+        min_args: 2,
+        max_args: usize::MAX,
+    },
+    FunctionSpec {
+        name: "year",
+        function: Function::DatePart(DateUnit::Year),
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "month",
+        function: Function::DatePart(DateUnit::Month),
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "day",
+        function: Function::DatePart(DateUnit::Day),
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "hour",
+        function: Function::DatePart(DateUnit::Hour),
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "minute",
+        function: Function::DatePart(DateUnit::Minute),
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "second",
+        function: Function::DatePart(DateUnit::Second),
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "truncate",
+        function: Function::DateTruncate,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "format",
+        function: Function::DateFormat,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "date",
+        function: Function::ParseDate,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "datetime",
+        function: Function::ParseDateTime,
+        min_args: 1,
+        max_args: 1,
+    },
+    FunctionSpec {
+        name: "today",
+        function: Function::CurrentDate,
+        min_args: 0,
+        max_args: 0,
+    },
+    FunctionSpec {
+        name: "now",
+        function: Function::CurrentDateTime,
+        min_args: 0,
+        max_args: 0,
+    },
+];
+
+fn function(name: &str, arity: usize) -> Option<Function> {
+    let standard = FUNCTIONS
+        .iter()
+        .find(|spec| spec.name == name && (spec.min_args..=spec.max_args).contains(&arity))
+        .map(|spec| spec.function);
+    if standard.is_some() || arity != 2 {
+        return standard;
+    }
+    let (operation, unit) = name.split_once('_')?;
+    let unit = match unit {
+        "years" => DateUnit::Year,
+        "months" => DateUnit::Month,
+        "days" => DateUnit::Day,
+        "hours" => DateUnit::Hour,
+        "minutes" => DateUnit::Minute,
+        "seconds" => DateUnit::Second,
+        _ => return None,
+    };
+    match operation {
+        "add" => Some(Function::DateAdd(unit)),
+        "sub" | "subtract" => Some(Function::DateSubtract(unit)),
+        "diff" => Some(Function::DateDifference(unit)),
+        _ => None,
+    }
+}
+
+// The boolean distinguishes a method call from a zero-argument property.
+fn method(expr: &Expr) -> Option<(Function, bool)> {
+    match expr {
+        Expr::MethodCall(call, ..) => function(&call.name, call.args.len() + 1).map(|f| (f, true)),
+        Expr::Property(property, ..) => function(&property.2, 1).map(|f| (f, false)),
+        _ => None,
+    }
+}
+
+struct Built {
+    condition: Condition,
+    is_unit_literal: bool,
+}
+
+fn requires_database(expression: &Expression<'_>, model: &Model) -> bool {
+    let mut required = false;
+    expression.walk(&mut Vec::new(), &mut |path| {
+        match path.last().copied() {
+            Some(ASTNode::Expr(Expr::Variable(info, ..)))
+                if info.2.is_empty()
+                    && model
+                        .fields
+                        .iter()
+                        .any(|field| field.name == info.1.as_str()) =>
+            {
+                required = true;
+            }
+            Some(ASTNode::Expr(Expr::FnCall(call, ..)))
+                if matches!(
+                    function(&call.name, call.args.len()),
+                    Some(
+                        Function::CurrentDate
+                            | Function::CurrentDateTime
+                            | Function::ParseDate
+                            | Function::ParseDateTime
+                    )
+                ) || call.name == "like" =>
+            {
+                required = true;
+            }
+            _ => {}
+        }
+        !required
+    });
+    required
+}
+
+pub(super) fn translate_filter(
+    context: &mut EvalContext,
+    expression: &Expression<'_>,
+    model: &Model,
+) -> Result<Condition, Box<EvalAltResult>> {
+    let mut error: Option<Box<EvalAltResult>> = None;
+    expression.walk(&mut Vec::new(), &mut |path| {
+        match path.last().copied() {
+            Some(ASTNode::Expr(Expr::BoolConstant(true, ..))) => {
+                error = Some("literal `where true` is not allowed; use `::all` for every row".into());
+            }
+            Some(ASTNode::Expr(Expr::Variable(info, ..)))
+                if !info.2.is_empty()
+                    || !model.fields.iter().any(|field| field.name == info.1.as_str()) =>
+            {
+                error = Some(format!(
+                    "standalone filter `{}` must be a database field, not a Rhai variable or constant",
+                    info.1
+                ).into());
+            }
+            _ => {}
+        }
+        false
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    translate(context, expression, model)
+}
+
+pub(super) fn translate(
+    context: &mut EvalContext,
+    expression: &Expression<'_>,
+    model: &Model,
+) -> Result<Condition, Box<EvalAltResult>> {
+    let mut nodes = Vec::new();
+    let mut error: Option<Box<EvalAltResult>> = None;
+    let mut skip_children_of = None;
+    expression.walk(&mut Vec::new(), &mut |path| {
+        if let Some(depth) = skip_children_of {
+            if path.len() > depth {
+                return true;
+            }
+            skip_children_of = None;
+        }
+        let Some(ASTNode::Expr(expr)) = path.last().copied() else {
+            error = Some("statements are unsupported in database filters".into());
+            return false;
+        };
+        if !matches!(
+            expr,
+            Expr::Variable(..)
+                | Expr::BoolConstant(..)
+                | Expr::IntegerConstant(..)
+                | Expr::FloatConstant(..)
+                | Expr::CharConstant(..)
+                | Expr::StringConstant(..)
+                | Expr::Unit(..)
+                | Expr::MethodCall(..)
+                | Expr::Property(..)
+        ) && !requires_database(&Expression::from(expr), model)
+        {
+            match context.eval_expression_tree(&Expression::from(expr)) {
+                Ok(value) => {
+                    nodes.push((path.len(), Resolved::Value(Condition::Value(value), false)));
+                    skip_children_of = Some(path.len());
+                    return true;
+                }
+                Err(err) => {
+                    error = Some(err);
+                    return false;
+                }
+            }
+        }
+        let node: Result<Resolved, Box<EvalAltResult>> = match expr {
+            Expr::Variable(info, ..) => {
+                let name = info.1.as_str();
+                let is_field =
+                    info.2.is_empty() && model.fields.iter().any(|field| field.name == name);
+                // Resolve only the name actually used in the expression:
+                // unrelated scope variables must not trigger collision errors.
+                let value = match context.eval_expression_tree(&Expression::from(expr)) {
+                    Ok(value) => Some(value),
+                    Err(error) if matches!(&*error, EvalAltResult::ErrorVariableNotFound(..)) => {
+                        None
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                        return false;
+                    }
+                };
+                match (is_field, value) {
+                    (true, Some(_)) => {
+                        Err(format!("`{name}` is both a model field and a Rhai variable").into())
+                    }
+                    (true, None) => Ok(Resolved::Value(Condition::Field(name.to_owned()), false)),
+                    (false, Some(value)) => Ok(Resolved::Value(Condition::Value(value), false)),
+                    (false, None) => Err(format!("unknown field or variable `{name}`").into()),
+                }
+            }
+            Expr::BoolConstant(..)
+            | Expr::IntegerConstant(..)
+            | Expr::FloatConstant(..)
+            | Expr::CharConstant(..)
+            | Expr::StringConstant(..)
+            | Expr::Unit(..) => match context.eval_expression_tree(&Expression::from(expr)) {
+                Ok(value) => Ok(Resolved::Value(
+                    Condition::Value(value),
+                    matches!(expr, Expr::Unit(..)),
+                )),
+                Err(err) => {
+                    error = Some(err);
+                    return false;
+                }
+            },
+            Expr::And(..) => Ok(Resolved::Operator(Operator::And)),
+            Expr::Or(..) => Ok(Resolved::Operator(Operator::Or)),
+            Expr::Coalesce(..) => Ok(Resolved::Function(Function::Coalesce)),
+            Expr::Dot(pair, flags, ..) if !flags.contains(ASTFlags::NEGATED) => {
+                match method(&pair.rhs) {
+                    Some((function, is_method)) => Ok(Resolved::Method(function, is_method)),
+                    None => Err("unsupported database function or argument count".into()),
+                }
+            }
+            Expr::MethodCall(..) | Expr::Property(..)
+                if matches!(
+                    path.get(path.len().saturating_sub(2)),
+                    Some(ASTNode::Expr(Expr::Dot(pair, flags, ..)))
+                        if !flags.contains(ASTFlags::NEGATED)
+                            && method(&pair.rhs).is_some()
+                            && std::ptr::eq(expr, &pair.rhs)
+                ) =>
+            {
+                match expr {
+                    Expr::Property(..) => return true,
+                    // The walker visits each argument beneath this node.
+                    Expr::MethodCall(..) => Ok(Resolved::Arguments),
+                    _ => Err("invalid database function arguments".into()),
+                }
+            }
+            Expr::FnCall(call, ..)
+                if matches!(call.op_token, Some(Token::Bang)) && call.args.len() == 1 =>
+            {
+                Ok(Resolved::Not)
+            }
+            Expr::FnCall(call, ..)
+                if call.args.len() == 1
+                    && matches!(call.op_token, Some(Token::Minus | Token::Plus)) =>
+            {
+                Ok(if matches!(call.op_token, Some(Token::Minus)) {
+                    Resolved::Negate
+                } else {
+                    Resolved::Positive
+                })
+            }
+            Expr::FnCall(call, ..) if call.is_operator_call() && call.args.len() == 2 => {
+                let op = match call.op_token.as_ref() {
+                    Some(Token::In | Token::NotIn) => {
+                        // Rhai rewrites membership to contains(haystack, needle).
+                        // For !in it wraps that call in a separate logical NOT.
+                        nodes.push((path.len(), Resolved::Membership));
+                        return true;
+                    }
+                    Some(Token::EqualsTo) => Operator::Eq,
+                    Some(Token::NotEqualsTo) => Operator::Ne,
+                    Some(Token::LessThan) => Operator::Lt,
+                    Some(Token::LessThanEqualsTo) => Operator::Le,
+                    Some(Token::GreaterThan) => Operator::Gt,
+                    Some(Token::GreaterThanEqualsTo) => Operator::Ge,
+                    Some(Token::Plus) => Operator::Add,
+                    Some(Token::Minus) => Operator::Subtract,
+                    Some(Token::Multiply) => Operator::Multiply,
+                    Some(Token::Divide) => Operator::Divide,
+                    Some(Token::Modulo) => Operator::Remainder,
+                    _ => {
+                        error =
+                            Some(format!("unsupported database operator `{}`", call.name).into());
+                        return false;
+                    }
+                };
+                Ok(Resolved::Operator(op))
+            }
+            Expr::FnCall(call, ..) if !call.is_qualified() => {
+                if call.name == "contains" && call.args.len() == 2 {
+                    nodes.push((path.len(), Resolved::Membership));
+                    return true;
+                }
+                match function(&call.name, call.args.len()) {
+                    Some(function) => Ok(Resolved::Function(function)),
+                    None => Err(format!(
+                        "unsupported database function or argument count `{}`",
+                        call.name
+                    )
+                    .into()),
+                }
+            }
+            _ => {
+                error = Some("unsupported expression in database filter".into());
+                return false;
+            }
+        };
+        match node {
+            Ok(node) => {
+                nodes.push((path.len(), node));
+                true
+            }
+            Err(err) => {
+                error = Some(err);
+                false
+            }
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    // Walker paths give depths, not child counts. Count each node's direct
+    // children before rebuilding the preorder sequence into a condition tree.
+    let mut arities = vec![0; nodes.len()];
+    let mut parents: Vec<usize> = Vec::new();
+    for (index, (depth, _)) in nodes.iter().enumerate() {
+        while parents
+            .last()
+            .is_some_and(|parent| nodes[*parent].0 >= *depth)
+        {
+            parents.pop();
+        }
+        if let Some(parent) = parents.last() {
+            arities[*parent] += 1;
+        }
+        parents.push(index);
+    }
+    let mut nodes = nodes.into_iter().map(|(_, node)| node).zip(arities);
+    let condition = build(&mut nodes)?;
+    if nodes.next().is_some() {
+        return Err("invalid database expression tree".into());
+    }
+    Ok(condition.condition)
+}
+
+// Consume one preorder subtree, including its recorded direct children.
+fn build(nodes: &mut impl Iterator<Item = (Resolved, usize)>) -> Result<Built, Box<EvalAltResult>> {
+    match nodes.next() {
+        Some((Resolved::Value(condition, is_unit_literal), 0)) => Ok(Built {
+            condition,
+            is_unit_literal,
+        }),
+        Some((Resolved::Not, 1)) => Ok(Built {
+            condition: Condition::Not(Box::new(build(nodes)?.condition)),
+            is_unit_literal: false,
+        }),
+        Some((Resolved::Negate, 1)) => Ok(Built {
+            condition: Condition::Binary {
+                op: Operator::Subtract,
+                left: Box::new(Condition::Value(0_i64.into())),
+                right: Box::new(build(nodes)?.condition),
+            },
+            is_unit_literal: false,
+        }),
+        Some((Resolved::Positive, 1)) => Ok(Built {
+            condition: Condition::Binary {
+                op: Operator::Add,
+                left: Box::new(Condition::Value(0_i64.into())),
+                right: Box::new(build(nodes)?.condition),
+            },
+            is_unit_literal: false,
+        }),
+        Some((Resolved::Membership, 2)) => {
+            let haystack = build(nodes)?.condition;
+            let needle = build(nodes)?.condition;
+            let condition = match haystack {
+                Condition::Value(ref value) if value.is::<rhai::Array>() => {
+                    let values = value.clone_cast::<rhai::Array>();
+                    if values.len() > MAX_MEMBERSHIP_VALUES {
+                        return Err(format!(
+                            "database membership lists cannot exceed {MAX_MEMBERSHIP_VALUES} elements"
+                        )
+                        .into());
+                    }
+                    if values.iter().any(rhai::Dynamic::is_unit) {
+                        return Err("database membership lists cannot contain (); use an explicit null check".into());
+                    }
+                    Condition::In {
+                        value: Box::new(needle),
+                        values,
+                    }
+                }
+                haystack => Condition::Function {
+                    function: Function::Contains,
+                    arguments: vec![haystack, needle],
+                },
+            };
+            Ok(Built {
+                condition,
+                is_unit_literal: false,
+            })
+        }
+        Some((Resolved::Function(function), arity)) => {
+            let arguments = (0..arity)
+                .map(|_| build(nodes).map(|arg| arg.condition))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Built {
+                condition: Condition::Function {
+                    function,
+                    arguments,
+                },
+                is_unit_literal: false,
+            })
+        }
+        Some((Resolved::Method(function, is_method), arity))
+            if arity == if is_method { 2 } else { 1 } =>
+        {
+            let mut arguments = vec![build(nodes)?.condition];
+            if is_method {
+                let Some((Resolved::Arguments, count)) = nodes.next() else {
+                    return Err("invalid database function arguments".into());
+                };
+                for _ in 0..count {
+                    arguments.push(build(nodes)?.condition);
+                }
+            }
+            Ok(Built {
+                condition: Condition::Function {
+                    function,
+                    arguments,
+                },
+                is_unit_literal: false,
+            })
+        }
+        Some((Resolved::Operator(op), count))
+            if count == 2 || (count > 2 && matches!(op, Operator::And | Operator::Or)) =>
+        {
+            let mut left = build(nodes)?;
+            for _ in 1..count {
+                let right = build(nodes)?;
+                // Only a syntactic unit literal becomes a null check;
+                // captured unit values remain ordinary parameters.
+                let condition = if matches!(op, Operator::Eq | Operator::Ne)
+                    && (right.is_unit_literal || left.is_unit_literal)
+                {
+                    let value = if right.is_unit_literal {
+                        left.condition
+                    } else {
+                        right.condition
+                    };
+                    let is_null = Condition::IsNull(Box::new(value));
+                    if op == Operator::Ne {
+                        Condition::Not(Box::new(is_null))
+                    } else {
+                        is_null
+                    }
+                } else {
+                    Condition::Binary {
+                        op,
+                        left: Box::new(left.condition),
+                        right: Box::new(right.condition),
+                    }
+                };
+                left = Built {
+                    condition,
+                    is_unit_literal: false,
+                };
+            }
+            Ok(left)
+        }
+        _ => Err("invalid database expression tree".into()),
+    }
+}

@@ -1,0 +1,51 @@
+// Rhai allows one custom-syntax parser per starting keyword, so every `@`
+// form (reads, drafts and writes) lives in this single grammar.
+// The first twelve rules have `@` handlers in `mod.rs`, in the same order.
+// Helper rules below them are not registered independently on the engine.
+
+// Keyed reads return one record; the bracket expressions follow primary-key order.
+// Composite keys have at most 16 components.
+Lookup = '@' model:'$ident$' ('.' dot_key:'$ident$' | BracketKey)
+
+// Reads select either every row (`::all`) or the rows matching a filter, then
+// may add an order (up to 32 fields; use `-field` or `field desc`), an offset, and
+// a shape. `first`/`last` return one record (or `()`), `limit n`/`tail n`
+// return n records in the selected order, and `count`/`exists` return a
+// number/boolean.
+Find = '@' model:'$ident$' (Filter | All)
+ Order? Offset? Shape?
+
+// Reads may omit `::all` when an order, offset or shape follows. A bare
+// `@users` is not valid, and writes always require `::all`.
+FindAll = '@' model:'$ident$'
+ (Order Offset? Shape? | Offset Shape? | Shape)
+
+// Drafts are in-memory maps; an optional `=> patch` seeds their fields.
+Draft = '@' model:'$ident$' '::' 'new' Patch?
+
+// Writes follow a read target and `do`. A patch map uses `=>`; inline
+// assignments are bounded to 64 per statement. Ordering, offset and limit are
+// never allowed before a write.
+Insert = '@' model:'$ident$' InsertBody
+InsertKey = '@' model:'$ident$' BracketKey InsertBody
+UpdateKey = '@' model:'$ident$' BracketKey UpdateBody
+UpdateFilter = '@' model:'$ident$' Filter UpdateBody
+// Writing to every row requires the explicit `::all` target.
+UpdateAll = '@' model:'$ident$' All UpdateBody
+DeleteKey = '@' model:'$ident$' BracketKey DeleteBody
+DeleteFilter = '@' model:'$ident$' Filter DeleteBody
+DeleteAll = '@' model:'$ident$' All DeleteBody
+
+// Each helper must begin with a literal: the generator also emits a standalone
+// registration for every rule.
+BracketKey = '[' key:'$expr$' (',' key:'$expr$'){0,15} ']'
+Filter = 'where' filter:'$expr$'
+All = '::' 'all'
+Order = 'order' (sort:('+' field:'$ident$') | sort:('-' field:'$ident$') | sort:(field:'$ident$' direction:('asc' | 'desc')?)) (',' (sort:('+' field:'$ident$') | sort:('-' field:'$ident$') | sort:(field:'$ident$' direction:('asc' | 'desc')?))){0,31}
+Offset = 'offset' offset:'$expr$'
+Shape = first:'first' | last:'last' | 'limit' limit:'$expr$' | 'tail' tail:'$expr$' | count:'count' | exists:'exists'
+Patch = '=>' patch:'$expr$'
+AssignmentOperator = op:('=' | '+=' | '-=' | '*=' | '/=' | '%=')
+InsertBody = 'do' 'insert' (Patch | field:'$ident$' '=' value:'$expr$' (',' field:'$ident$' '=' value:'$expr$'){0,63})
+UpdateBody = 'do' 'update' (Patch | field:'$ident$' AssignmentOperator value:'$expr$' (',' field:'$ident$' AssignmentOperator value:'$expr$'){0,63})
+DeleteBody = 'do' 'delete'

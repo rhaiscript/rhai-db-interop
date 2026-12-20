@@ -1,0 +1,23 @@
+[package]
+name = "rhai-db-interop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Database query syntax and backend integration for Rhai"
+repository = "https://github.com/rhaiscript/rhai-db-interop"
+readme = "README.md"
+
+[features]
+default = ["db"]
+db = ["rhai/internals"]
+db-sea-orm = ["db", "dep:sea-orm", "dep:tokio"]
+
+[dependencies]
+rhai = { version = "1.25", features = ["sync", "serde", "metadata"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
+sea-orm = { version = "2", default-features = false, features = ["runtime-tokio"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+sea-orm = { version = "2", default-features = false, features = ["macros", "runtime-tokio", "sqlx-sqlite", "sqlx-postgres"] }
