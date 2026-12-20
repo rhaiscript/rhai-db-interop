@@ -121,14 +121,10 @@ impl Bind {
             Value::SmallInt(v) => Self::SmallInt(v),
             Value::Int(v) => Self::Int(v),
             Value::BigInt(v) => Self::BigInt(v),
-            Value::TinyUnsigned(v) if dialect == Dialect::Sqlite => {
-                Self::SmallInt(v.map(i16::from))
-            }
-            Value::SmallUnsigned(v) if dialect == Dialect::Sqlite => Self::Int(v.map(i32::from)),
-            Value::Unsigned(v) if dialect == Dialect::Sqlite => Self::BigInt(v.map(i64::from)),
-            Value::BigUnsigned(v) if dialect == Dialect::Sqlite => {
-                Self::BigInt(v.map(unsigned).transpose()?)
-            }
+            Value::TinyUnsigned(v) => Self::SmallInt(v.map(i16::from)),
+            Value::SmallUnsigned(v) => Self::Int(v.map(i32::from)),
+            Value::Unsigned(v) => Self::BigInt(v.map(i64::from)),
+            Value::BigUnsigned(v) => Self::BigInt(v.map(unsigned).transpose()?),
             Value::Float(v) => Self::Float(v),
             Value::Double(v) => Self::Double(v),
             Value::String(v) => Self::Text(v),
@@ -144,7 +140,7 @@ impl Bind {
                 Dialect::Postgres => Self::Timestamptz(v.map(|v| v.with_timezone(&Utc))),
                 _ => return Err("unsupported parameter type".into()),
             },
-            _ => return Err("unsupported parameter type".into()),
+            other => return Err(format!("unsupported parameter type {other:?}")),
         })
     }
 }

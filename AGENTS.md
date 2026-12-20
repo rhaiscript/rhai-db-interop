@@ -23,8 +23,8 @@ Database query syntax for [Rhai](https://github.com/rhaiscript/rhai), registered
 - `src/diesel.rs`: Diesel adapter over r2d2 pools (feature `db-diesel`; builds SQL with sea-query and binds it through a custom `QueryFragment`).
 - `src/plan.rs`: table definitions and request planning shared by the SQLx and Diesel adapters.
 - `src/sql.rs`: sea-query translation shared by all adapters (compiled with any adapter feature).
-- Also run `cargo test --features db-diesel,db-sqlite,db-postgres --test db` for Diesel changes (its PostgreSQL tests have never been run locally).
-- Also run `cargo test --features db-sqlx,db-sqlite,db-postgres --test db` for SQLx changes (PostgreSQL tests need `RHAI_TEST_POSTGRES_URL` and `--include-ignored`; the SQLx ones have never been run locally).
+- Also run `cargo test --features db-diesel,db-sqlite,db-postgres --test db` for Diesel changes.
+- Also run `cargo test --features db-sqlx,db-sqlite,db-postgres --test db` for SQLx changes (PostgreSQL tests need `RHAI_TEST_POSTGRES_URL` and `--include-ignored`).
 - `tests/`: single `db` test target (`tests/main.rs`; `autotests = false`): mock, SQLite and PostgreSQL tests.
 
 ## Commands
