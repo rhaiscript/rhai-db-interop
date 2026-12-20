@@ -689,8 +689,8 @@ Phase 2 progress and remaining checks:
   ```
 
   Representative non-SeaORM adapters remain unverified. The SQLx equivalents
-  use `--features db-sqlx,db-sqlite,db-postgres` and the same skips; they have
-  never been run against a real PostgreSQL server.
+  use `--features db-sqlx,db-sqlite,db-postgres` and the same skips; they
+  passed locally against PostgreSQL 16 in a container (87 passed, 2 skipped).
 
   CI runs the SQLite and PostgreSQL database tests with PostgreSQL 18, excluding
   the separate shared-pool regression and its direct SeaORM control.
@@ -794,8 +794,9 @@ guarantees with real databases.
   (`DynQuery`) and rows are decoded with `Row::get_value`. Table definition
   and request planning are shared with SQLx in `src/plan.rs`
   (`DieselTable`/`SqlxTable` are the same type). Tests are ported from SQLx
-  (`tests/diesel*.rs`): SQLite 66 passed; PostgreSQL tests compile only and
-  have never run. r2d2 pools cannot be closed, so no closed-pool test exists;
+  (`tests/diesel*.rs`): SQLite 66 passed; PostgreSQL tests also passed
+  locally against PostgreSQL 16 in a container (87 passed, 2 skipped; the
+  fix needed was binding unsigned values on PostgreSQL). r2d2 pools cannot be closed, so no closed-pool test exists;
   an unreachable pool reports "database connection is closed or unavailable".
   Dependency advisory checks for `diesel` are outstanding.
 - **Status:** SQLx is implemented (`db-sqlx`, `src/sqlx.rs`) for SQLite and
@@ -808,8 +809,7 @@ guarantees with real databases.
   `RETURNING`. MySQL is unsupported. SQLite tests (ported 1:1 from SeaORM,
   including cross-backend scenarios) pass locally. The SQLx PostgreSQL tests
   (`tests/sqlx_cross.rs`, ignored, need `RHAI_TEST_POSTGRES_URL`) are wired
-  into CI and compile, but have never been run; PostgreSQL decoding for SQLx
-  is unverified.
+  into CI and passed locally against PostgreSQL 16 in a container.
 - **Diesel:** Use Diesel's native stack; do not require SeaORM or sea-query.
 - **SQLx:** Support direct DB access without requiring an ORM. Evaluate SQLx
   `QueryBuilder` versus optional `sea-query` for dynamic SQL generation before
