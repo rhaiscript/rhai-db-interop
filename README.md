@@ -3,8 +3,8 @@
 ## Database syntax (experimental)
 
 The default `db` feature exposes backend-neutral reads and mutations.
-An application implements `db::Backend`, registers model metadata and field types locally, and
-provides the backend through `db::register` on a Rhai engine. The optional
+An application implements `Backend`, registers model metadata and field types locally, and
+provides the backend through `register` on a Rhai engine. The optional
 `db-sea-orm` feature provides a SeaORM 2.x adapter, and `db-sqlx` provides a
 SQLx adapter using registered `SqlxTable` definitions. `db-diesel` provides a
 synchronous Diesel adapter over an r2d2 pool using `DieselTable` definitions
@@ -34,7 +34,7 @@ Subsequent property
 and index access applies to the returned record. A bare `@users` is not a
 valid expression. A keyed lookup returns a map or an error; a filtered read
 returns an array of maps. Filtered arrays are limited to 100 records by
-default; `db::register_with_limit` configures the
+default; `register_with_limit` configures the
 limit. Exceeding it is an error, not a truncated result. Positional reads use
 primary-key order by default, and explicit ordering uses keys as tie-breakers.
 Each sort field may use `+`/`-` or `asc`/`desc`, but not both; bare fields
@@ -46,7 +46,7 @@ The SeaORM adapter uses an application's existing pool and entity types:
 
 ```rust,ignore
 use std::sync::Arc;
-use rhai_db_interop::{db::{self, sea_orm::SeaOrmBackend}, rhai::Engine};
+use rhai_db_interop::{self as db, sea_orm::SeaOrmBackend, rhai::Engine};
 
 let mut backend = SeaOrmBackend::new(pool.clone())?;
 backend.register::<users::Entity>("users")?;
@@ -104,7 +104,7 @@ transaction was rolled back. It cannot interrupt a running block transaction.
 Keep the pool's runtime alive through cleanup.
 Commit failures can have an unknown outcome.
 
-Use `db::register_read_only(&mut engine, backend)` to reject database mutations
+Use `register_read_only(&mut engine, backend)` to reject database mutations
 through that registration while permitting reads and drafts.
 `register_read_only_with_limit` also accepts an array cap.
 
@@ -112,10 +112,10 @@ An application can wrap a backend with a mutation policy. For example, this
 rejects all database syntax writes while permitting reads:
 
 ```rust,ignore
-let guarded = rhai_db_interop::db::guard_mutations(backend, |_, _| {
+let guarded = rhai_db_interop::guard_mutations(backend, |_, _| {
     Err("database is read-only".into())
 });
-rhai_db_interop::db::register(&mut engine, guarded)?;
+rhai_db_interop::register(&mut engine, guarded)?;
 ```
 
 The callback receives the model name and proposed mutation; returning an error
