@@ -242,10 +242,10 @@ date/time parsing must convert ISO 8601 string parameters according to the
 field type. SeaORM defaults offset-free timestamps to UTC or a configured IANA
 timezone and rejects ambiguous or nonexistent local times.
 
-The syntax grammar and generated registration live in `src/db/database.ungram`
-and `src/db/database.generated`. Use the graph-based version of
+The syntax grammar and generated registration live in `src/database.ungram`
+and `src/database.generated`. Use the graph-based version of
 `rhai-syntax-gen` to regenerate or check the latter with
-`rhai-syntax-gen --grammar src/db/database.ungram --output src/db/database.generated`
+`rhai-syntax-gen --grammar src/database.ungram --output src/database.generated`
 (add `--check` to verify it without writing).
 
 ## Testing

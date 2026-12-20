@@ -2,8 +2,8 @@ use std::io::Write;
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rhai_db_interop::db::{self, sea_orm::SeaOrmBackend};
 use rhai_db_interop::rhai::{Array, Dynamic, Engine, Map};
+use rhai_db_interop::{self as db, sea_orm::SeaOrmBackend};
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, EntityTrait, QueryOrder,
 };

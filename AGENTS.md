@@ -16,13 +16,13 @@ Database query syntax for [Rhai](https://github.com/rhaiscript/rhai), registered
 
 ## Layout
 
-- `src/db/database.ungram` is the grammar; `src/db/database.generated` is generated from it (check in both).
-- `src/db/mod.rs`, `src/db/expression.rs`: backend-neutral contract and expression translation.
-- `src/db/sea_orm.rs`: SeaORM 2.x adapter (feature `db-sea-orm`).
-- `src/db/sqlx.rs`: SQLx adapter (feature `db-sqlx`).
-- `src/db/diesel.rs`: Diesel adapter over r2d2 pools (feature `db-diesel`; builds SQL with sea-query and binds it through a custom `QueryFragment`).
-- `src/db/plan.rs`: table definitions and request planning shared by the SQLx and Diesel adapters.
-- `src/db/sql.rs`: sea-query translation shared by all adapters (compiled with any adapter feature).
+- `src/database.ungram` is the grammar; `src/database.generated` is generated from it (check in both).
+- `src/lib.rs`, `src/expression.rs`: backend-neutral contract and expression translation.
+- `src/sea_orm.rs`: SeaORM 2.x adapter (feature `db-sea-orm`).
+- `src/sqlx.rs`: SQLx adapter (feature `db-sqlx`).
+- `src/diesel.rs`: Diesel adapter over r2d2 pools (feature `db-diesel`; builds SQL with sea-query and binds it through a custom `QueryFragment`).
+- `src/plan.rs`: table definitions and request planning shared by the SQLx and Diesel adapters.
+- `src/sql.rs`: sea-query translation shared by all adapters (compiled with any adapter feature).
 - Also run `cargo test --features db-diesel,db-sqlite,db-postgres --test db` for Diesel changes (its PostgreSQL tests have never been run locally).
 - Also run `cargo test --features db-sqlx,db-sqlite,db-postgres --test db` for SQLx changes (PostgreSQL tests need `RHAI_TEST_POSTGRES_URL` and `--include-ignored`; the SQLx ones have never been run locally).
 - `tests/db/`: mock, SQLite and PostgreSQL tests.
@@ -30,7 +30,7 @@ Database query syntax for [Rhai](https://github.com/rhaiscript/rhai), registered
 ## Commands
 
 ```sh
-rhai-syntax-gen --grammar src/db/database.ungram --output src/db/database.generated --check
+rhai-syntax-gen --grammar src/database.ungram --output src/database.generated --check
 cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked
 cargo test --test db --locked
 cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked -- -D warnings

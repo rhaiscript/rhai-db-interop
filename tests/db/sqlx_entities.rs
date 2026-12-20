@@ -1,9 +1,9 @@
 //! SeaORM-shaped entities, snapshots and backend wrapper over SQLx, so the
 //! cross-backend scenarios match `cross_backend.rs` line for line.
 
-use rhai_db_interop::db::sqlx::{ColumnType, SqlxBackend, SqlxTable};
-use rhai_db_interop::db::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
 use rhai_db_interop::rhai::EvalAltResult;
+use rhai_db_interop::sqlx::{ColumnType, SqlxBackend, SqlxTable};
+use rhai_db_interop::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
 use sqlx::Row;
 
 use super::sqlx_compat::DatabaseConnection;
