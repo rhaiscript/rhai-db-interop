@@ -260,6 +260,15 @@ pub enum Condition {
         /// Function arguments.
         arguments: Vec<Condition>,
     },
+    /// A conditional (`CASE WHEN ... THEN ... END`) from a Rhai `if` expression.
+    ///
+    /// Branches are tried in order. Without `otherwise` the result is `NULL`.
+    Case {
+        /// Condition and result pairs.
+        branches: Vec<(Condition, Condition)>,
+        /// Result when no condition matches.
+        otherwise: Option<Box<Condition>>,
+    },
 }
 
 /// A read request after parsing and name resolution.

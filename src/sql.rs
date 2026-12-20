@@ -128,6 +128,21 @@ pub(crate) fn field_type(
             function: Function::CurrentDate | Function::ParseDate,
             ..
         } => Ok(Some(ColumnType::Date)),
+        Condition::Case {
+            branches,
+            otherwise,
+        } => {
+            for result in branches
+                .iter()
+                .map(|(_, then)| then)
+                .chain(otherwise.as_deref())
+            {
+                if let Some(ty) = field_type(cols, result)? {
+                    return Ok(Some(ty));
+                }
+            }
+            Ok(None)
+        }
         Condition::Binary {
             op: Operator::Add,
             left,
@@ -217,6 +232,19 @@ pub(crate) fn validate_numeric(cols: &dyn Columns, condition: &Condition) -> Res
                 | Function::DatePart(_),
             ..
         } => Ok(()),
+        Condition::Case {
+            branches,
+            otherwise,
+        } => {
+            for result in branches
+                .iter()
+                .map(|(_, then)| then)
+                .chain(otherwise.as_deref())
+            {
+                validate_numeric(cols, result)?;
+            }
+            Ok(())
+        }
         Condition::Function {
             function: Function::Coalesce,
             arguments,
@@ -270,6 +298,29 @@ pub(crate) fn expression(
         Condition::Value(value) => Ok(Expr::val(sql_value(value, expected, timezone)?)),
         Condition::IsNull(value) => Ok(expression(cols, value, None, dialect, timezone)?.is_null()),
         Condition::Not(value) => Ok(expression(cols, value, None, dialect, timezone)?.not()),
+        Condition::Case {
+            branches,
+            otherwise,
+        } => {
+            let ty = field_type(cols, condition)?;
+            let hint = ty.as_ref().or(expected);
+            let mut branches = branches.iter();
+            let (first_when, first_then) = branches.next().ok_or("conditional has no branches")?;
+            let mut case = Expr::case(
+                expression(cols, first_when, None, dialect, timezone)?,
+                expression(cols, first_then, hint, dialect, timezone)?,
+            );
+            for (when, then) in branches {
+                case = case.case(
+                    expression(cols, when, None, dialect, timezone)?,
+                    expression(cols, then, hint, dialect, timezone)?,
+                );
+            }
+            if let Some(otherwise) = otherwise {
+                case = case.finally(expression(cols, otherwise, hint, dialect, timezone)?);
+            }
+            Ok(case.into())
+        }
         Condition::In { value, values } => {
             if values.len() > super::MAX_MEMBERSHIP_VALUES {
                 return Err("database membership list is too large".into());

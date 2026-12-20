@@ -4,7 +4,10 @@
 //! A second pass reconstructs the condition tree from node depths. This keeps
 //! backend-dependent SQL generation separate from Rhai name resolution.
 
-use rhai::{ASTFlags, ASTNode, EvalAltResult, EvalContext, Expr, Expression, Token};
+use rhai::{
+    ASTFlags, ASTNode, Dynamic, EvalAltResult, EvalContext, Expr, Expression, FlowControl, Stmt,
+    StmtBlock, Token,
+};
 
 use super::{Condition, DateUnit, Function, Model, Operator, MAX_MEMBERSHIP_VALUES};
 
@@ -307,6 +310,77 @@ fn requires_database(expression: &Expression<'_>, model: &Model) -> bool {
     required
 }
 
+fn value_of(
+    context: &mut EvalContext,
+    block: &StmtBlock,
+    model: &Model,
+) -> Result<Condition, Box<EvalAltResult>> {
+    match block.statements() {
+        [Stmt::Expr(expr)] => translate(context, &Expression::from(&**expr), model),
+        _ => Err("conditional branches must be a single expression".into()),
+    }
+}
+
+// An `if`/`else if`/`else` expression becomes a `CASE`; a missing `else` is NULL, as in Rhai.
+fn translate_if(
+    context: &mut EvalContext,
+    flow: &FlowControl,
+    model: &Model,
+) -> Result<Condition, Box<EvalAltResult>> {
+    // Constant conditions are folded: a true arm ends the chain and a
+    // false or NULL arm is dropped without translating its result.
+    let mut branches = Vec::new();
+    let mut flow = flow;
+    let otherwise = loop {
+        let when = translate(context, &Expression::from(&flow.expr), model)?;
+        match &when {
+            Condition::Value(value) if value.is_bool() => {
+                if value.as_bool().unwrap_or(false) {
+                    break Some(Box::new(value_of(context, &flow.body, model)?));
+                }
+            }
+            Condition::Value(value) if value.is_unit() => {}
+            _ => branches.push((when, value_of(context, &flow.body, model)?)),
+        }
+        match flow.branch.statements() {
+            [] => break None,
+            [Stmt::If(next, ..)] => flow = next,
+            _ => break Some(Box::new(value_of(context, &flow.branch, model)?)),
+        }
+    };
+    if branches.is_empty() {
+        return Ok(otherwise.map_or(Condition::Value(Dynamic::UNIT), |result| *result));
+    }
+    Ok(Condition::Case {
+        branches,
+        otherwise,
+    })
+}
+
+// Drop leading NULL constants, stop after the first non-null constant, and
+// collapse to a single operand when nothing else can be NULL-checked.
+fn fold_coalesce(arguments: Vec<Condition>) -> Condition {
+    let mut kept = Vec::new();
+    for argument in arguments {
+        match &argument {
+            Condition::Value(value) if value.is_unit() => continue,
+            Condition::Value(_) => {
+                kept.push(argument);
+                break;
+            }
+            _ => kept.push(argument),
+        }
+    }
+    match kept.len() {
+        0 => Condition::Value(Dynamic::UNIT),
+        1 => kept.remove(0),
+        _ => Condition::Function {
+            function: Function::Coalesce,
+            arguments: kept,
+        },
+    }
+}
+
 pub(super) fn translate_filter(
     context: &mut EvalContext,
     expression: &Expression<'_>,
@@ -425,6 +499,23 @@ pub(super) fn translate(
                 }
             },
             Expr::And(..) => Ok(Resolved::Operator(Operator::And)),
+            Expr::Stmt(block) => {
+                let [Stmt::If(flow, ..)] = block.statements() else {
+                    error = Some("unsupported statement in database expression".into());
+                    return false;
+                };
+                match translate_if(context, flow, model) {
+                    Ok(case) => {
+                        nodes.push((path.len(), Resolved::Value(case, false)));
+                        skip_children_of = Some(path.len());
+                        return true;
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                        return false;
+                    }
+                }
+            }
             Expr::Or(..) => Ok(Resolved::Operator(Operator::Or)),
             Expr::Coalesce(..) => Ok(Resolved::Function(Function::Coalesce)),
             Expr::Dot(pair, flags, ..) if !flags.contains(ASTFlags::NEGATED) => {
@@ -629,11 +720,16 @@ fn build(nodes: &mut impl Iterator<Item = (Resolved, usize)>) -> Result<Built, B
             let arguments = (0..arity)
                 .map(|_| build(nodes).map(|arg| arg.condition))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Built {
-                condition: Condition::Function {
+            let condition = if function == Function::Coalesce {
+                fold_coalesce(arguments)
+            } else {
+                Condition::Function {
                     function,
                     arguments,
-                },
+                }
+            };
+            Ok(Built {
+                condition,
                 is_unit_literal: false,
             })
         }

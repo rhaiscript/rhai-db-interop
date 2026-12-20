@@ -129,6 +129,8 @@ handoff with progress and newly agreed decisions after each slice.
   field names.
 - The adapter supports basic scalar result fields, comparisons, boolean
   and arithmetic operations, array membership, null checks, `coalesce`,
+  `if`/`else if`/`else` expressions (lowered to `CASE WHEN`; a missing `else`
+  yields NULL),
   string containment, string functions, and raw SQL `like` patterns.
   Inline update RHS expressions are lowered to SQL atomically. Column-free
   subexpressions are evaluated in Rhai; database date/time functions remain
