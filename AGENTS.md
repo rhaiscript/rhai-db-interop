@@ -5,7 +5,7 @@ Database query syntax for [Rhai](https://github.com/rhaiscript/rhai), registered
 ## Read first
 
 - `DB-HANDOFF.md` is the master spec and current handoff. Keep it up to date after each slice. Do not weaken or change agreed syntax or semantics without reporting the conflict and getting a decision.
-- `README.md` for usage.
+- `README.md` is the front page; user docs are in `docs/`: `syntax-tutorial.md`, `reference.md` and one integration guide per adapter (`sea-orm.md`, `sqlx.md`, `diesel.md`). Update them with any syntax, API or adapter change (including the "not supported" table in the tutorial).
 
 ## Related repositories
 
