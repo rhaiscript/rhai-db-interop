@@ -19,22 +19,25 @@ Database query syntax for [Rhai](https://github.com/rhaiscript/rhai), registered
 - `src/db/database.ungram` is the grammar; `src/db/database.generated` is generated from it (check in both).
 - `src/db/mod.rs`, `src/db/expression.rs`: backend-neutral contract and expression translation.
 - `src/db/sea_orm.rs`: SeaORM 2.x adapter (feature `db-sea-orm`).
+- `src/db/sqlx.rs`: SQLx adapter (feature `db-sqlx`).
+- `src/db/sql.rs`: sea-query translation shared by both adapters (compiled with either adapter feature).
+- Also run `cargo test --features db-sqlx,db-sqlite,db-postgres --test db` for SQLx changes (PostgreSQL tests need `RHAI_TEST_POSTGRES_URL` and `--include-ignored`; the SQLx ones have never been run locally).
 - `tests/db/`: mock, SQLite and PostgreSQL tests.
 
 ## Commands
 
 ```sh
 rhai-syntax-gen --grammar src/db/database.ungram --output src/db/database.generated --check
-cargo test --features db-sea-orm --test db --locked
-cargo test --features db --test db --locked
-cargo clippy --features db-sea-orm --test db --locked -- -D warnings
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked
+cargo test --test db --locked
+cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
 PostgreSQL tests are `#[ignore]` and need `RHAI_TEST_POSTGRES_URL` (a dedicated database; the role must be able to create schemas). Run them with:
 
 ```sh
-cargo test --features db-sea-orm --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+cargo test --features db-sea-orm,db-sqlite,db-postgres --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
 ```
 
 Cloud agents have no PostgreSQL: do not report those tests as passed; leave them to CI.

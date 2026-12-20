@@ -13,9 +13,15 @@ use std::sync::Arc;
 
 use rhai::{Dynamic, Engine, EvalAltResult, Map, ParseError};
 
+pub mod console;
 mod expression;
 #[cfg(feature = "db-sea-orm")]
 pub mod sea_orm;
+#[cfg(any(feature = "db-sea-orm", feature = "db-sqlx"))]
+#[allow(clippy::too_many_arguments)]
+mod sql;
+#[cfg(feature = "db-sqlx")]
+pub mod sqlx;
 #[allow(
     clippy::needless_return,
     clippy::too_many_arguments,

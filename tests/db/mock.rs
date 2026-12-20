@@ -1109,3 +1109,89 @@ fn engine_runs_database_syntax_in_scripts() {
     engine.run_file(script.path().to_owned()).unwrap();
     assert_eq!(backend.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn read_only_mode_toggles_and_confirmation_declines_before_backend() {
+    let backend = Arc::new(TestBackend::default());
+    let mode = db::console::ReadOnlyMode::new(true);
+    let mut engine = Engine::new();
+    db::register(&mut engine, db::console::read_only(backend.clone(), &mode)).unwrap();
+    engine.run("@users[42]").unwrap();
+    let error = engine.run("@users::all do delete").unwrap_err().to_string();
+    assert!(error.contains("read-only mode"), "{error}");
+    assert!(backend.mutations.lock().unwrap().is_empty());
+    mode.set(false);
+    engine.run("@users::all do delete").unwrap();
+    assert_eq!(backend.mutations.lock().unwrap().len(), 1);
+
+    let backend = Arc::new(TestBackend::default());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let confirmed = db::console::confirm_mutations(backend.clone(), move |model, mutation| {
+        log.lock()
+            .unwrap()
+            .push(db::console::describe_mutation(model, mutation));
+        !db::console::is_broad_mutation(mutation)
+    });
+    let mut engine = Engine::new();
+    db::register(&mut engine, confirmed).unwrap();
+    engine.run("@users[1] do update age = 2").unwrap();
+    let error = engine.run("@users::all do delete").unwrap_err().to_string();
+    assert!(error.contains("declined"), "{error}");
+    assert_eq!(backend.mutations.lock().unwrap().len(), 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "update `users` set age on one key",
+            "delete from `users` on ALL rows"
+        ]
+    );
+}
+
+struct Named(TestBackend);
+
+impl Backend for Named {
+    fn model_names(&self) -> Result<Vec<String>, Box<EvalAltResult>> {
+        Ok(vec!["users".into(), "orders".into()])
+    }
+
+    fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>> {
+        self.0.model(name)
+    }
+
+    fn read(
+        &self,
+        model: &str,
+        read: Read,
+        max_rows: usize,
+    ) -> Result<ReadResult, Box<EvalAltResult>> {
+        self.0.read(model, read, max_rows)
+    }
+}
+
+#[test]
+fn completion_and_formatting() {
+    assert!(db::console::complete_models(&TestBackend::default(), "").is_empty());
+    let backend = Named(TestBackend::default());
+    assert_eq!(db::console::complete_models(&backend, "o"), ["orders"]);
+    assert_eq!(
+        db::console::complete_fields(&backend, "users", "a"),
+        ["age", "active", "account", "asc"]
+    );
+    assert!(db::console::complete_fields(&backend, "nope", "").is_empty());
+
+    let (engine, _) = setup();
+    let rows = engine
+        .eval::<Dynamic>("[#{id: 1, name: \"a\"}, #{id: 22, name: ()}]")
+        .unwrap();
+    assert_eq!(
+        db::console::format_result(&rows),
+        "id | name\n---+-----\n1  | a\n22 | NULL"
+    );
+    let record = engine.eval::<Dynamic>("#{id: 1}").unwrap();
+    assert_eq!(
+        db::console::format_result(&record),
+        "Field | Value\n------+------\nid    | 1"
+    );
+    assert_eq!(db::console::format_records(&[]), "(no rows)");
+}
