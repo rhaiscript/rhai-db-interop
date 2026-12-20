@@ -2,8 +2,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use rhai_db_interop::db::{
-    self, AssignmentOp, Backend, Condition, DateUnit, Field, FieldType, Function, Model, Mutation,
-    MutationResult, Operator, Read, ReadResult,
+    self, AssignmentOp, Backend, Condition, DateUnit, Field, FieldInfo, FieldType, Function, Model,
+    Mutation, MutationResult, Operator, Read, ReadResult,
 };
 use rhai_db_interop::rhai::{Dynamic, Engine, EvalAltResult, Map, Module, Scope};
 
@@ -31,13 +31,14 @@ impl Backend for TestBackend {
             "created_at",
             "asc",
             "desc",
+            "describe",
         ]
         .into_iter()
         .map(|name| Field {
             name: name.to_owned(),
             field_type: match name {
                 "id" | "age" => FieldType::Integer,
-                "active" => FieldType::Boolean,
+                "active" | "describe" => FieldType::Boolean,
                 "account" | "name" => FieldType::String,
                 "created_at" => FieldType::DateTime,
                 _ => FieldType::Other,
@@ -112,6 +113,125 @@ fn setup() -> (Engine, Arc<TestBackend>) {
     let backend = Arc::new(TestBackend::default());
     db::register(&mut engine, backend.clone()).unwrap();
     (engine, backend)
+}
+
+#[test]
+fn model_enumeration_is_explicitly_unsupported_by_default() {
+    let backend = Arc::new(TestBackend::default());
+    assert!(backend.model_names().is_err());
+    let guarded = db::guard_mutations(backend, |_, _| Ok(()));
+    assert!(guarded.model_names().is_err());
+}
+
+#[test]
+fn describe_prints_visible_metadata_without_reading_records() {
+    struct Restricted;
+    impl Backend for Restricted {
+        fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>> {
+            let mut model = TestBackend::default().model(name)?;
+            model.fields.retain(|field| field.name == "id");
+            Ok(model)
+        }
+        fn describe(&self, _: &str) -> Result<Vec<FieldInfo>, Box<EvalAltResult>> {
+            Ok(vec![
+                FieldInfo {
+                    name: "id".into(),
+                    nullable: Some(false),
+                    has_default: Some(false),
+                    generated: None,
+                    insert_required: Some(true),
+                },
+                FieldInfo {
+                    name: "secret".into(),
+                    nullable: None,
+                    has_default: None,
+                    generated: None,
+                    insert_required: None,
+                },
+            ])
+        }
+        fn read(&self, _: &str, _: Read, _: usize) -> Result<ReadResult, Box<EvalAltResult>> {
+            panic!("describe must not read records")
+        }
+    }
+
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let printed = output.clone();
+    let mut engine = Engine::new();
+    engine.on_print(move |text| printed.lock().unwrap().push(text.to_owned()));
+    db::register_read_only(&mut engine, Arc::new(Restricted)).unwrap();
+    assert!(engine.eval::<Dynamic>("@users describe").unwrap().is_unit());
+    let output = output.lock().unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(output[0].contains("Field | Info"));
+    assert!(
+        output[0].contains("id    | int, primary key 1, not null, no default, required on insert")
+    );
+    assert!(!output[0].contains("secret"));
+    assert!(!output[0].contains("name"));
+}
+
+#[test]
+fn describe_default_metadata_has_ordered_keys_and_unknown_properties() {
+    let (mut engine, backend) = setup();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let printed = output.clone();
+    engine.on_print(move |text| printed.lock().unwrap().push(text.to_owned()));
+    engine.run("@orders describe").unwrap();
+    assert!(engine.run("@missing describe").is_err());
+    assert!(backend.requests.lock().unwrap().is_empty());
+    assert_eq!(engine.eval::<i64>("let describe = 2; describe").unwrap(), 2);
+    engine.run("@users where describe").unwrap();
+    let output = output.lock().unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(output[0].contains("account    | string, primary key 1"));
+    assert!(output[0].contains("id         | int, primary key 2"));
+    assert!(!output[0].contains("nullable"));
+    assert!(!output[0].contains("not null"));
+    assert_eq!(backend.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn unsupported_transactions_fail_without_running_the_block() {
+    let (engine, backend) = setup();
+    assert!(engine.run("@>begin").is_err());
+    assert!(engine
+        .run("@>transaction { @users[42] do update age = 1; }")
+        .is_err());
+    assert!(backend.mutations.lock().unwrap().is_empty());
+}
+
+#[test]
+fn read_only_registration_rejects_all_writes_without_affecting_other_engines() {
+    let backend = Arc::new(TestBackend::default());
+    let mut read_only = Engine::new();
+    db::register_read_only(&mut read_only, backend.clone()).unwrap();
+    let mut writable = Engine::new();
+    db::register(&mut writable, backend.clone()).unwrap();
+
+    read_only.run("@users[42]").unwrap();
+    read_only.run("@users::new").unwrap();
+    for script in [
+        "@users do insert age = 1",
+        "@users[42] do insert age = 1",
+        "@users[42] do update age = 1",
+        "@users where active do update age = 1",
+        "@users::all do update age = 1",
+        "@users[42] do delete",
+        "@users where active do delete",
+        "@users::all do delete",
+    ] {
+        let error = read_only.run(script).unwrap_err().to_string();
+        assert!(error.contains("database is read-only"), "{script}: {error}");
+    }
+    assert!(backend.mutations.lock().unwrap().is_empty());
+    assert_eq!(
+        writable
+            .eval::<i64>("@users[42] do update age = 1")
+            .unwrap(),
+        1
+    );
+    assert_eq!(backend.mutations.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -789,6 +909,48 @@ fn nested_method_calls_walk_all_arguments() {
                 && matches!(&nested[..], [Condition::Field(_), Condition::Value(value)]
                     if value.clone_cast::<String>() == "!")
                 && replacement.clone_cast::<String>() == "x")))
+    );
+}
+
+#[test]
+fn chained_methods_preserve_receiver_and_arguments() {
+    let (engine, backend) = setup();
+    let _ = engine
+        .eval::<Dynamic>("@users where name.replace(\"A\", \"B\").upper().len == 3")
+        .unwrap();
+    assert!(engine
+        .eval::<Dynamic>("@users where name.missing().upper == \"ANN\"")
+        .is_err());
+    let requests = backend.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let Read::Filter(Condition::Binary { left, .. }) = &requests[0].1 else {
+        panic!("expected comparison");
+    };
+    let Condition::Function {
+        function: Function::Length,
+        arguments,
+    } = &**left
+    else {
+        panic!("expected length");
+    };
+    let [Condition::Function {
+        function: Function::Upper,
+        arguments,
+    }] = &arguments[..]
+    else {
+        panic!("expected uppercase");
+    };
+    let [Condition::Function {
+        function: Function::Replace,
+        arguments,
+    }] = &arguments[..]
+    else {
+        panic!("expected replacement");
+    };
+    assert!(
+        matches!(&arguments[..], [Condition::Field(name), Condition::Value(find), Condition::Value(replacement)]
+        if name == "name" && find.clone_cast::<String>() == "A"
+            && replacement.clone_cast::<String>() == "B")
     );
 }
 

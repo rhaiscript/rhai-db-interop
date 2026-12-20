@@ -10,12 +10,14 @@ readme = "README.md"
 [features]
 default = ["db"]
 db = ["rhai/internals"]
-db-sea-orm = ["db", "dep:sea-orm", "dep:tokio"]
+db-sea-orm = ["db", "dep:sea-orm", "dep:tokio", "dep:chrono", "dep:chrono-tz"]
 
 [dependencies]
 rhai = { version = "1.25", features = ["sync", "serde", "metadata"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
-sea-orm = { version = "2", default-features = false, features = ["runtime-tokio"], optional = true }
+sea-orm = { version = "2", default-features = false, features = ["runtime-tokio", "with-chrono"], optional = true }
+chrono = { version = "0.4.46", default-features = false, features = ["std"], optional = true }
+chrono-tz = { version = "0.10.4", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

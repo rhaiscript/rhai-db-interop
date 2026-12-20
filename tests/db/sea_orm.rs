@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rhai_db_interop::db::{
     self, sea_orm::SeaOrmBackend, Assignment, AssignmentOp, Backend, Condition, Mutation,
@@ -106,6 +106,44 @@ mod numbers {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+mod events {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "events")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i32,
+        pub on_day: Option<Date>,
+        pub on_year: Option<i32>,
+        pub occurred_at: Option<DateTime>,
+        pub occurred_at_tz: Option<DateTimeWithTimeZone>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod described_defaults {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "described_defaults")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        #[sea_orm(default_value = "new")]
+        pub status: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 async fn setup() -> (DatabaseConnection, Arc<SeaOrmBackend>) {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.execute_unprepared(
@@ -129,6 +167,979 @@ fn engine(backend: Arc<SeaOrmBackend>, cap: usize) -> Engine {
     let mut engine = Engine::new();
     db::register_with_limit(&mut engine, backend, cap).unwrap();
     engine
+}
+
+async fn transaction_backend() -> SeaOrmBackend {
+    let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
+    options.max_connections(1);
+    let db = Database::connect(options).await.unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER NOT NULL, active BOOLEAN NOT NULL, email TEXT);
+         INSERT INTO users VALUES (42, 'Ann', 30, 1, NULL);",
+    )
+    .await
+    .unwrap();
+    let mut backend = SeaOrmBackend::new(db).unwrap();
+    backend.register::<users::Entity>("users").unwrap();
+    backend
+}
+
+#[test]
+fn describe_uses_entity_metadata_without_querying_a_table() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (connection, _) = runtime.block_on(setup());
+    let mut backend = SeaOrmBackend::new(connection).unwrap();
+    backend.register::<users::Entity>("users").unwrap();
+    backend.register::<blobs::Entity>("blobs").unwrap();
+    backend
+        .register::<described_defaults::Entity>("defaults")
+        .unwrap();
+    let mut engine = engine(Arc::new(backend), 100);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let printed = output.clone();
+    engine.on_print(move |text| printed.lock().unwrap().push(text.to_owned()));
+    engine
+        .run("@users describe; @blobs describe; @defaults describe")
+        .unwrap();
+    let output = output.lock().unwrap();
+    assert!(output[0].contains("id     | int, primary key 1, not null"));
+    assert!(output[0].contains("email  | string, nullable"));
+    assert!(output[1].contains("payload"));
+    assert!(output[2].contains("id     | int, primary key 1, not null, generated"));
+    assert!(output[2].contains("status | string, not null, default declared"));
+}
+
+#[test]
+fn model_names_support_host_completion_without_querying_tables() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let db = runtime
+        .block_on(Database::connect("sqlite::memory:"))
+        .unwrap();
+    let mut backend = SeaOrmBackend::new(db).unwrap();
+    backend.register::<users::Entity>("users").unwrap();
+    backend.register::<orders::Entity>("orders").unwrap();
+    let session = Arc::new(backend.session());
+    let guarded = db::guard_mutations(session, |_, _| Err("read only".into()));
+
+    assert_eq!(guarded.model_names().unwrap(), ["orders", "users"]);
+    assert!(guarded
+        .model("users")
+        .unwrap()
+        .fields
+        .iter()
+        .any(|field| field.name == "email"));
+    assert!(guarded.model("missing").is_err());
+}
+
+#[test]
+fn sqlite_console_transactions_span_evaluations_and_roll_back_on_drop() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = runtime.block_on(transaction_backend());
+    let session = Arc::new(backend.session());
+    let other = engine(Arc::new(backend.session()), 100);
+    let engine = engine(session.clone(), 100);
+
+    assert!(!session.rollback_if_open().unwrap());
+    assert!(engine.run("@>commit").is_err());
+    engine.run("@>begin").unwrap();
+    assert!(engine.run("@>begin").is_err());
+    assert!(other.run("@>commit").is_err());
+    engine.run("@users[42] do update age = 31").unwrap();
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 31);
+    engine.run("@>rollback").unwrap();
+    assert_eq!(other.eval::<i64>("@users[42].age").unwrap(), 30);
+
+    engine
+        .run("@>begin; @users[42] do update age = 31")
+        .unwrap();
+    assert!(session.rollback_if_open().unwrap());
+    assert!(!session.rollback_if_open().unwrap());
+    assert_eq!(other.eval::<i64>("@users[42].age").unwrap(), 30);
+
+    engine
+        .run("@>begin; @users[42] do update age = 32; @>commit")
+        .unwrap();
+    assert_eq!(other.eval::<i64>("@users[42].age").unwrap(), 32);
+    engine
+        .run("@>begin; @users[42] do update age = 33")
+        .unwrap();
+    drop(engine);
+    drop(session);
+    assert_eq!(other.eval::<i64>("@users[42].age").unwrap(), 32);
+}
+
+#[test]
+fn host_can_combine_metadata_confirmation_printing_and_session_cleanup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = runtime.block_on(transaction_backend());
+    let session = Arc::new(backend.session());
+    let approved = Arc::new(AtomicBool::new(false));
+    let policy = approved.clone();
+    let guarded = db::guard_mutations(session.clone(), move |_, _| {
+        if policy.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("write not confirmed".into())
+        }
+    });
+    assert_eq!(guarded.model_names().unwrap(), ["users"]);
+    assert!(guarded
+        .model("users")
+        .unwrap()
+        .fields
+        .iter()
+        .any(|f| f.name == "age"));
+
+    let mut engine = Engine::new();
+    db::register_with_limit(&mut engine, guarded, 100).unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let printed = output.clone();
+    engine.on_print(move |text| printed.lock().unwrap().push(text.to_owned()));
+    engine.run("@users describe; @>begin").unwrap();
+    assert!(output.lock().unwrap()[0].contains("age"));
+    assert!(engine.run("@users[42] do update age = 31").is_err());
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 30);
+
+    approved.store(true, Ordering::SeqCst);
+    engine.run("@users[42] do update age = 31").unwrap();
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 31);
+    assert!(session.rollback_if_open().unwrap());
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 30);
+}
+
+#[test]
+fn sqlite_block_transactions_commit_values_and_rollback_errors() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = runtime.block_on(transaction_backend());
+    let session = Arc::new(backend.session());
+    let mut engine = engine(session.clone(), 100);
+    engine.register_fn("host_cleanup", move || {
+        session
+            .rollback_if_open()
+            .map_err(Box::<rhai::EvalAltResult>::from)
+    });
+    assert_eq!(
+        engine
+            .eval::<i64>("@>transaction { @users[42] do update age = 35; 42 }")
+            .unwrap(),
+        42
+    );
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 35);
+    assert!(engine
+        .run("@>transaction { @users[42] do update age = 36; throw \"stop\"; }")
+        .is_err());
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 35);
+    assert!(engine
+        .run("@>transaction { @users[42] do update age = 37; @>commit; }")
+        .is_err());
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 35);
+    assert!(engine.run("@>transaction { @>begin; }").is_err());
+    assert!(engine.run("@>transaction { host_cleanup(); }").is_err());
+    assert!(engine.run("@>rollback").is_err());
+}
+
+#[test]
+fn sqlite_configured_timezone_parses_offsets_and_rejects_dst_gaps_and_folds() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let db = runtime
+        .block_on(Database::connect("sqlite::memory:"))
+        .unwrap();
+    exercise_configured_timezone(&runtime, db);
+}
+
+#[test]
+fn sqlite_timestamp_predicates_compare_instants_without_losing_precision() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let db = runtime
+        .block_on(Database::connect("sqlite::memory:"))
+        .unwrap();
+    runtime
+        .block_on(db.execute_unprepared(
+            "CREATE TABLE events (
+                id INTEGER PRIMARY KEY, on_day DATE, on_year INTEGER,
+                occurred_at DATETIME, occurred_at_tz DATETIME
+            );
+            INSERT INTO events (id, occurred_at) VALUES
+                (1, '2024-02-29T12:30:45Z'),
+                (2, '2024-02-29 12:30:45'),
+                (3, '2024-02-29T13:30:45+01:00'),
+                (4, 1709209845),
+                (5, '2024-02-29T12:30:45.123456789Z'),
+                (6, '2024-02-29T12:30:45.123456790Z'),
+                (7, '2024-02-29T12:30:45.1Z'),
+                (8, '2024-02-29T12:30:45.10Z'),
+                (9, NULL),
+                (10, -1),
+                (11, '1969-12-31T23:59:59.5Z'),
+                (12, 0),
+                (13, '2024-02-29T12:30:45.1234567891Z');
+            UPDATE events SET occurred_at_tz = '2024-02-29T12:30:45Z'
+                WHERE id IN (1, 2, 3, 4);",
+        ))
+        .unwrap();
+    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
+    backend.register::<events::Entity>("events").unwrap();
+    let engine = engine(Arc::new(backend), 100);
+    for (script, expected) in [
+        ("@events where occurred_at == \"2024-02-29T12:30:45Z\" count", 4),
+        ("@events where occurred_at == \"2024-02-29T12:30:45.1Z\" count", 2),
+        ("@events where occurred_at == \"2024-02-29T12:30:45.123456789Z\" count", 1),
+        ("@events where occurred_at == \"2024-02-29T12:30:45.1234567890Z\" count", 1),
+        ("@events where occurred_at > \"2024-02-29T12:30:45.123456789Z\" count", 2),
+        ("@events where occurred_at >= \"2024-02-29T12:30:45.123456789Z\" count", 3),
+        ("@events where occurred_at != \"2024-02-29T12:30:45Z\" count", 8),
+        ("@events where occurred_at < \"1970-01-01T00:00:00Z\" count", 2),
+        ("@events where occurred_at <= \"1969-12-31T23:59:59Z\" count", 1),
+        ("@events where occurred_at == \"1969-12-31T23:59:59Z\" count", 1),
+        ("@events where occurred_at == () count", 1),
+        ("let x = (); @events where occurred_at == x count", 0),
+        ("@events where occurred_at == occurred_at_tz count", 4),
+        ("@events where occurred_at == datetime(\"2024-02-29T13:30:45+01:00\") count", 4),
+        ("@events where occurred_at in [\"2024-02-29T12:30:45Z\", \"1970-01-01T00:00:00Z\"] count", 5),
+        ("@events where occurred_at !in [\"2024-02-29T12:30:45Z\", \"1970-01-01T00:00:00Z\"] count", 7),
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
+    }
+    assert!(engine
+        .run("@events where occurred_at == \"2024-02-29T12:30:45.1234567891Z\" count")
+        .is_err());
+    assert!(engine
+        .run("@events where occurred_at == \"2016-12-31T23:59:60Z\" count")
+        .is_err());
+    assert_eq!(
+        engine
+            .eval::<i64>(
+                "@events where occurred_at == \"2024-02-29T12:30:45Z\" do update on_year = 11"
+            )
+            .unwrap(),
+        4
+    );
+    runtime
+        .block_on(db.execute_unprepared(
+            "INSERT INTO events (id, occurred_at) VALUES
+                (14, '0000-01-01T00:00:00Z'),
+                (15, -62167219200),
+                (16, '9999-12-31T23:59:59Z'),
+                (17, '2024-02-29T12:30:45.999999999Z'),
+                (18, '2024-02-29T23:59:59.999999999Z');",
+        ))
+        .unwrap();
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at == \"0000-01-01T00:00:00Z\" count")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at == \"9999-12-31T23:59:59Z\" count")
+            .unwrap(),
+        1
+    );
+    for (script, expected) in [
+        ("@events where id == 4 && occurred_at.year == 2024 count", 1),
+        ("@events where id == 3 && occurred_at.hour == 12 count", 1),
+        ("@events where id == 17 && occurred_at.second == 45 count", 1),
+        (
+            "@events where id == 17 && occurred_at.format(\"%H:%M:%S\") == \"12:30:45\" count",
+            1,
+        ),
+        (
+            "@events where id == 4 && occurred_at.truncate(\"hour\") == \"2024-02-29T12:00:00Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.truncate(\"second\") == \"2024-02-29T12:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 4 && occurred_at.format(\"%H:%M:%S\") == \"12:30:45\" count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.add_seconds(1) == \"2024-02-29T12:30:46.999999999Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.add_years(1) == \"2025-02-28T12:30:45.999999999Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.diff_seconds(\"2024-02-29T12:30:46Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.diff_seconds(\"2024-02-29T12:30:46.999999999Z\") == -1 count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.diff_minutes(\"2024-02-29T12:31:45Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where id == 4 && occurred_at.diff_hours(\"2024-02-29T10:30:45Z\") == 2 count",
+            1,
+        ),
+        (
+            "@events where id == 4 && occurred_at.diff_months(\"2024-01-31T12:30:45Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where id == 3 && occurred_at.diff_months(occurred_at_tz) == 0 count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.diff_months(\"2024-01-31T12:30:45.999999999Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where id == 17 && occurred_at.diff_months(\"2024-01-31T12:30:46Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where id == 18 && occurred_at.diff_months(\"2024-01-31T23:59:59.999999999Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where id == 4 && occurred_at.add_months(12) == \"2025-02-28T12:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 4 && occurred_at.add_hours(1) == \"2024-02-29T13:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 3 && occurred_at.sub_minutes(30) == \"2024-02-29T12:00:45Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 1 && occurred_at.add_days(-1) == \"2024-02-28T12:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where id == 9 && occurred_at.add_seconds(1) == () count",
+            1,
+        ),
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
+    }
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[17] do update occurred_at = occurred_at.add_seconds(1)")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[17].occurred_at").unwrap(),
+        "2024-02-29T12:30:46.999999999Z"
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where on_year == 11 count")
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>(
+                "let dates = []; for n in 0..500 { dates.push(\"2024-02-29T12:30:45Z\"); } \
+                 @events where occurred_at in dates count",
+            )
+            .unwrap(),
+        4
+    );
+}
+
+pub(super) fn exercise_configured_timezone(
+    runtime: &tokio::runtime::Runtime,
+    db: DatabaseConnection,
+) {
+    let (datetime, datetime_tz) = match db.get_database_backend() {
+        DatabaseBackend::Sqlite => ("DATETIME", "DATETIME"),
+        DatabaseBackend::Postgres => ("TIMESTAMP", "TIMESTAMPTZ"),
+        other => panic!("unsupported test database: {other:?}"),
+    };
+    runtime
+        .block_on(db.execute_unprepared(&format!(
+            "CREATE TABLE events (
+                id INTEGER PRIMARY KEY, on_day DATE, on_year INTEGER,
+                occurred_at {datetime}, occurred_at_tz {datetime_tz}
+            )"
+        )))
+        .unwrap();
+    let mut backend = SeaOrmBackend::new(db).unwrap();
+    backend.register::<events::Entity>("events").unwrap();
+    backend.set_default_timezone("America/New_York").unwrap();
+    assert!(backend.set_default_timezone("Not/A_Timezone").is_err());
+    let engine = engine(Arc::new(backend.session()), 100);
+    engine
+        .run(
+            "@events[1] do insert occurred_at = \"2024-01-15T12:00:00\", \
+             occurred_at_tz = \"2024-07-15T12:00:00\"",
+        )
+        .unwrap();
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at").unwrap(),
+        "2024-01-15T17:00:00Z"
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at_tz").unwrap(),
+        "2024-07-15T16:00:00+00:00"
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at == datetime(\"2024-01-15T12:00:00\") count",)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at_tz in [\"2024-07-15T12:00:00\"] count",)
+            .unwrap(),
+        1
+    );
+    for (local, reason) in [
+        ("2024-03-10T02:30:00", "nonexistent"),
+        ("2024-11-03T01:30:00", "ambiguous"),
+    ] {
+        for script in [
+            format!("@events[1] do update occurred_at = \"{local}\""),
+            format!("@events where occurred_at == \"{local}\" count"),
+            format!("@events where occurred_at_tz in [\"{local}\"] count"),
+            format!("@events where occurred_at == datetime(\"{local}\") count"),
+        ] {
+            let error = engine.run(&script).unwrap_err().to_string();
+            assert!(error.contains(reason), "{script}: {error}");
+        }
+    }
+    engine
+        .run("@events[1] do update occurred_at = \"2024-03-10T02:30:00-05:00\"")
+        .unwrap();
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at").unwrap(),
+        "2024-03-10T07:30:00Z"
+    );
+    engine
+        .run("@events[1] do update occurred_at = \"2024-11-03T01:30:00-04:00\"")
+        .unwrap();
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at").unwrap(),
+        "2024-11-03T05:30:00Z"
+    );
+}
+
+#[test]
+fn read_only_sessions_reject_writes_in_transactions() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = runtime.block_on(transaction_backend());
+    let session = Arc::new(backend.session());
+    let mut engine = Engine::new();
+    db::register_read_only(&mut engine, session).unwrap();
+    assert!(engine
+        .run("@>transaction { @users[42] do update age = 31; }")
+        .is_err());
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 30);
+    engine.run("@>begin").unwrap();
+    assert!(engine.run("@users[42] do update age = 31").is_err());
+    engine.run("@>rollback").unwrap();
+}
+
+#[test]
+fn waiting_session_does_not_block_another_sessions_commit() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = runtime.block_on(transaction_backend());
+    let writer = engine(Arc::new(backend.session()), 100);
+    let reader = Arc::new(backend.session());
+    writer
+        .run("@>begin; @users[42] do update age = 31")
+        .unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let reader = engine(reader, 100);
+        started_tx.send(()).unwrap();
+        result_tx
+            .send(reader.eval::<i64>("@users[42].age"))
+            .unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(result_rx
+        .recv_timeout(std::time::Duration::from_millis(100))
+        .is_err());
+    writer.run("@>commit").unwrap();
+    assert_eq!(
+        result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap(),
+        31
+    );
+    thread.join().unwrap();
+}
+
+pub(super) fn exercise_date_time_fields(runtime: &tokio::runtime::Runtime, db: DatabaseConnection) {
+    let (datetime_type, datetime_tz_type) = match db.get_database_backend() {
+        DatabaseBackend::Sqlite => ("DATETIME", "DATETIME"),
+        DatabaseBackend::Postgres => ("TIMESTAMP", "TIMESTAMPTZ"),
+        backend => panic!("unsupported test database backend: {backend:?}"),
+    };
+    runtime
+        .block_on(db.execute_unprepared(&format!(
+            "CREATE TABLE events (
+            id INTEGER PRIMARY KEY,
+            on_day DATE,
+            on_year INTEGER,
+            occurred_at {datetime_type},
+            occurred_at_tz {datetime_tz_type}
+        )"
+        )))
+        .unwrap();
+    runtime
+        .block_on(db.execute_unprepared(
+            "INSERT INTO events (id, on_day, occurred_at, occurred_at_tz) VALUES
+                (1, '2024-02-29', '2024-02-29 12:30:45', '2024-02-29T12:30:45+00:00'),
+                (2, NULL, NULL, NULL)",
+        ))
+        .unwrap();
+    let mut backend = SeaOrmBackend::new(db).unwrap();
+    backend.register::<events::Entity>("events").unwrap();
+    let engine = engine(Arc::new(backend), 100);
+
+    assert_eq!(
+        engine.eval::<String>("@events[1].on_day").unwrap(),
+        "2024-02-29"
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where on_day == \"2024-02-29\" count")
+            .unwrap(),
+        1
+    );
+    for (script, expected) in [
+        ("@events where occurred_at.year == 2024 count", 1),
+        ("@events where occurred_at.month == 2 count", 1),
+        ("@events where occurred_at.day == 29 count", 1),
+        ("@events where occurred_at.hour == 12 count", 1),
+        ("@events where occurred_at.minute == 30 count", 1),
+        ("@events where occurred_at.second == 45 count", 1),
+        ("@events where occurred_at_tz.hour == 12 count", 1),
+        (
+            "@events where occurred_at == datetime(\"2024-02-29T12:30:45Z\") count",
+            1,
+        ),
+        (
+            "@events where occurred_at_tz == datetime(\"2024-02-29T13:30:45+01:00\") count",
+            1,
+        ),
+        (
+            "@events where occurred_at.format(\"%Y-%m-%d %H:%M:%S\") == \"2024-02-29 12:30:45\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.add_minutes(1) == \"2024-02-29T12:31:45Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.add_months(1).add_months(1).add_months(1).add_months(1).add_months(1).add_months(1) == \"2024-08-29T12:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at.add_months(1).truncate(\"second\").add_months(1).truncate(\"second\").add_months(1).diff_seconds(\"2024-05-29T12:30:45Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where occurred_at_tz.sub_hours(1) == \"2024-02-29T11:30:45Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at_tz.truncate(\"minute\") == \"2024-02-29T12:30:00Z\" count",
+            1,
+        ),
+        (
+            "@events where occurred_at_tz.diff_minutes(\"2024-02-29T12:29:45Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_months(\"2024-01-31T12:30:45Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_months(\"2024-01-31T12:30:45.1Z\") == 0 count",
+            1,
+        ),
+        (
+            "@events where occurred_at_tz.diff_months(\"2024-03-31T13:30:45+01:00\") == -1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_years(\"2023-02-28T12:30:45Z\") == 1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_years(\"2025-02-28T12:30:45Z\") == -1 count",
+            1,
+        ),
+        (
+            "@events where occurred_at.diff_months(()) == () count",
+            2,
+        ),
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
+    }
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where on_day in [\"2024-02-29\"] count")
+            .unwrap(),
+        1
+    );
+    for (script, expected) in [
+        ("@events where on_day.year == 2024 count", 1),
+        ("@events where on_day.month == 2 count", 1),
+        ("@events where on_day.day == 29 count", 1),
+        ("@events where on_day.year + 1 == 2025 count", 1),
+        ("@events where on_day.year == () count", 1),
+        (
+            "@events where on_day.truncate(\"month\") == \"2024-02-01\" count",
+            1,
+        ),
+        ("@events where on_day == date(\"2024-02-29\") count", 1),
+        (
+            "@events where on_day.add_days(1) == date(\"2024-03-01\") count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_days(\"2024-03-01\") == -1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_days(date(\"2024-02-28\")) == 1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-01-31\") == 1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-03-31\") == -1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-03-28\") == 0 count",
+            1,
+        ),
+        (
+            "@events where diff_months(add_months(on_day, 1), \"2024-01-31\") == 1 count",
+            1,
+        ),
+        (
+            "@events where on_day.add_months(1).diff_months(\"2024-01-31\") == 1 count",
+            1,
+        ),
+        (
+            "@events where on_day.add_months(1).sub_days(1).day == 28 count",
+            1,
+        ),
+        (
+            "@events where on_day.add_months(1).add_months(1).add_months(1).add_months(1).add_months(1).add_months(1) == \"2024-08-29\" count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_years(\"2023-02-28\") == 1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_years(\"2020-02-29\") == 4 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_years(\"2025-02-28\") == -1 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_years(\"2025-02-27\") == 0 count",
+            1,
+        ),
+        (
+            "@events where on_day.diff_months(\"2024-01-31\") == () count",
+            1,
+        ),
+        ("@events where on_day.diff_years(()) == () count", 2),
+        (
+            "@events where on_day.diff_days(\"2024-02-01\") == () count",
+            1,
+        ),
+        (
+            "@events where on_day.format(\"date: %d/%m/%Y %%\") == \"date: 29/02/2024 %\" count",
+            1,
+        ),
+        ("@events where on_day.format(\"%Y\") == () count", 1),
+        (
+            "@events where on_day.add_days(1) == \"2024-03-01\" count",
+            1,
+        ),
+        (
+            "@events where on_day.sub_days(1) == \"2024-02-28\" count",
+            1,
+        ),
+        (
+            "@events where on_day.add_days(-1) == \"2024-02-28\" count",
+            1,
+        ),
+        ("@events where on_day.add_days(1) == () count", 1),
+        (
+            "@events where on_day.add_months(12) == \"2025-02-28\" count",
+            1,
+        ),
+        (
+            "@events where on_day.add_years(1) == \"2025-02-28\" count",
+            1,
+        ),
+        (
+            "@events where on_day.sub_years(1) == \"2023-02-28\" count",
+            1,
+        ),
+        ("@events where on_day.add_months(1) == () count", 1),
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
+    }
+    assert!(engine.run("@events where on_day.hour == 0 count").is_err());
+    assert!(engine.run("@events where id.year == 2024 count").is_err());
+    for script in [
+        "@events where on_day.format(\"%H\") == \"12\" count",
+        "@events where on_day.truncate(\"hour\") == on_day count",
+        "@events where occurred_at.truncate(\"week\") == occurred_at count",
+        "@events where on_day.format(\"%\") == \"\" count",
+        "@events where id.format(\"%Y\") == \"2024\" count",
+        "@events where on_day.format(id) == \"2024\" count",
+        "@events where on_day == date(\"2023-02-29\") count",
+        "@events where on_day == date(id) count",
+        "@events where occurred_at == datetime(\"invalid\") count",
+        "@events where occurred_at == datetime(id) count",
+        "@events where on_day.add_months(1).not_a_function() == 0 count",
+        "@events where on_day.not_a_function().year == 0 count",
+        "@events where on_day.not_a_function().add_days(1).year == 0 count",
+        "@events where on_day.diff_days(\"2023-02-29\") == 0 count",
+        "@events where on_day.diff_days(occurred_at) == 0 count",
+        "@events where on_day.diff_months(\"2023-02-29\") == 0 count",
+    ] {
+        assert!(engine.run(script).is_err(), "{script}");
+    }
+    assert!(engine
+        .run("@events where on_day.add_days(\"1\") == on_day count")
+        .is_err());
+    assert_eq!(
+        engine
+            .eval::<i64>("let days = (); @events where on_day.add_days(days) == () count")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[1] do update on_year = on_day.year")
+            .unwrap(),
+        1
+    );
+    assert_eq!(engine.eval::<i64>("@events[1].on_year").unwrap(), 2024);
+    for script in [
+        "@events[1] do update on_year = on_day.diff_hours(\"2024-02-28\")",
+        "@events[1] do update on_year = occurred_at.diff_days(on_day)",
+        "@events[1] do update on_year = occurred_at.add_months(1.5).year",
+        "@events[1] do update on_year = on_day.format(\"%Q\")",
+    ] {
+        assert!(engine.run(script).is_err(), "{script}");
+        assert_eq!(engine.eval::<i64>("@events[1].on_year").unwrap(), 2024);
+    }
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at").unwrap(),
+        "2024-02-29T12:30:45Z"
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at_tz").unwrap(),
+        "2024-02-29T12:30:45+00:00"
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at == \"2024-02-29T12:30:45Z\" count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at_tz == \"2024-02-29T07:30:45-05:00\" count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where occurred_at_tz == \"2024-02-29T12:30:45Z\" count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[2] do update occurred_at = \"2025-01-03T08:00:00-05:00\"")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[2].occurred_at").unwrap(),
+        "2025-01-03T13:00:00Z"
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[2] do update occurred_at_tz = \"2025-01-03T13:00:00\"")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[2].occurred_at_tz").unwrap(),
+        "2025-01-03T13:00:00+00:00"
+    );
+    engine
+        .eval::<Map>("@events[5] do insert occurred_at_tz = \"2000-02-29T12:00:00+02:00\"")
+        .unwrap();
+    assert_eq!(
+        engine.eval::<String>("@events[5].occurred_at_tz").unwrap(),
+        "2000-02-29T10:00:00+00:00"
+    );
+    for invalid in ["2024-02-29", "2024-02-30T12:00:00", "not-a-date"] {
+        let script = format!("@events[2] do update occurred_at = \"{invalid}\"");
+        assert!(engine.run(&script).is_err(), "{script}");
+    }
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where on_day == () count")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[2] do update on_day = \"2025-01-03\"")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[2].on_day").unwrap(),
+        "2025-01-03"
+    );
+    assert_eq!(
+        engine
+            .eval::<String>("(@events[3] do insert on_day = \"2000-02-29\").on_day")
+            .unwrap(),
+        "2000-02-29"
+    );
+    for invalid in ["2023-02-29", "2024-2-29", "2024-01-01T00:00:00"] {
+        let script = format!("@events[1] do update on_day = \"{invalid}\"");
+        assert!(engine.run(&script).is_err(), "{script}");
+        let script = format!("@events where on_day == \"{invalid}\" count");
+        assert!(engine.eval::<i64>(&script).is_err(), "{script}");
+        let script = format!("@events[4] do insert on_day = \"{invalid}\"");
+        assert!(engine.run(&script).is_err(), "{script}");
+        assert_eq!(
+            engine.eval::<i64>("@events where id == 4 count").unwrap(),
+            0
+        );
+        assert_eq!(
+            engine.eval::<String>("@events[1].on_day").unwrap(),
+            "2024-02-29"
+        );
+    }
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[2] do update on_day = ()")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where on_day == () count")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[1] do update on_day = on_day.add_days(1)")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[1].on_day").unwrap(),
+        "2024-03-01"
+    );
+    engine
+        .eval::<Map>("@events[6] do insert on_day = \"2024-01-31\"")
+        .unwrap();
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where id == 6 && on_day.add_months(1) == \"2024-02-29\" count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[6] do update on_day = on_day.add_months(1)")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine.eval::<String>("@events[6].on_day").unwrap(),
+        "2024-02-29"
+    );
+    engine
+        .eval::<Map>("@events[7] do insert on_day = \"9999-12-31\"")
+        .unwrap();
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where id == 7 && on_day.add_months(0) == on_day count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[6] do update on_day = today()")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where id == 6 && on_day == today() count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events where id == 6 && on_day.add_days(1) == today().add_days(1) count")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("@events[1] do update occurred_at = now(), occurred_at_tz = now()")
+            .unwrap(),
+        1
+    );
+    for script in [
+        "@events where id == 1 && occurred_at <= now() count",
+        "@events where id == 1 && occurred_at_tz <= now() count",
+        "@events where id == 1 && now().year == today().year count",
+    ] {
+        assert_eq!(engine.eval::<i64>(script).unwrap(), 1, "{script}");
+    }
+}
+
+#[test]
+fn sqlite_iso_date_reads_and_writes() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db = runtime
+        .block_on(Database::connect("sqlite::memory:"))
+        .unwrap();
+    exercise_date_time_fields(&runtime, db);
 }
 
 #[test]
@@ -1167,4 +2178,24 @@ async fn sqlite_pool_works_from_a_blocking_console_thread() {
     .unwrap()
     .unwrap();
     assert_eq!(result, "Ann");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sqlite_transactions_work_from_a_blocking_console_thread() {
+    let backend = Arc::new(transaction_backend().await);
+    let result = tokio::task::spawn_blocking(move || {
+        let session = Arc::new(backend.session());
+        let console = engine(session.clone(), 100);
+        console
+            .run("@>begin; @users[42] do update age = 31")
+            .unwrap();
+        assert_eq!(console.eval::<i64>("@users[42].age").unwrap(), 31);
+        drop(console);
+        drop(session);
+        engine(Arc::new(backend.session()), 100).eval::<i64>("@users[42].age")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, 30);
 }

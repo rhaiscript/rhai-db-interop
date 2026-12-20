@@ -79,6 +79,21 @@ pub struct Model {
     pub key_fields: Vec<String>,
 }
 
+/// Optional information about one field exposed by a backend.
+#[derive(Clone, Debug)]
+pub struct FieldInfo {
+    /// Script-facing field name.
+    pub name: String,
+    /// Whether the field accepts SQL null, when known.
+    pub nullable: Option<bool>,
+    /// Whether a default is known to exist.
+    pub has_default: Option<bool>,
+    /// Whether the backend knows values are generated automatically.
+    pub generated: Option<bool>,
+    /// Whether a value must be supplied on insert, when known.
+    pub insert_required: Option<bool>,
+}
+
 /// An operation in a backend-neutral filter expression.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operator {
@@ -176,6 +191,10 @@ pub enum Function {
     /// Subtract calendar or clock units. Month/year overflow clamps to month end.
     DateSubtract(DateUnit),
     /// Difference between two values in the given unit.
+    ///
+    /// Month/year differences count whole units by advancing the earlier
+    /// value with month-end clamping; reversing the arguments reverses the
+    /// sign. Timestamps use UTC and include fractional seconds.
     DateDifference(DateUnit),
     /// Truncate to the named calendar or clock unit.
     DateTruncate,
@@ -355,11 +374,38 @@ pub enum MutationResult {
 
 /// A backend receiving validated, backend-neutral read requests.
 pub trait Backend: Send + Sync + 'static {
+    /// Return visible model names for host completion, without a database request.
+    ///
+    /// Implementations must not expose models unavailable to this backend
+    /// session. The default reports that enumeration is unsupported.
+    fn model_names(&self) -> Result<Vec<String>, Box<EvalAltResult>> {
+        Err("database model enumeration is unsupported".into())
+    }
+
     /// Return locally registered metadata, or an error if it is unavailable.
     ///
     /// This must not issue a database request: the syntax handler uses the
     /// metadata to resolve names and validate key arity before a read.
     fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>>;
+
+    /// Return locally available descriptive metadata, without fetching records.
+    ///
+    /// Unknown properties are represented by `None`. Descriptions must not
+    /// expose fields omitted from [`Backend::model`].
+    fn describe(&self, name: &str) -> Result<Vec<FieldInfo>, Box<EvalAltResult>> {
+        Ok(self
+            .model(name)?
+            .fields
+            .into_iter()
+            .map(|field| FieldInfo {
+                name: field.name,
+                nullable: None,
+                has_default: None,
+                generated: None,
+                insert_required: None,
+            })
+            .collect())
+    }
 
     /// Execute a read. A keyed lookup returns one record or an error. For a
     /// filtered read, return up to `max_rows` records, without silently
@@ -385,6 +431,31 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<MutationResult, Box<EvalAltResult>> {
         Err("unsupported database mutation".into())
     }
+
+    /// Begin a transaction owned by this backend session.
+    fn transaction_begin(&self) -> Result<(), Box<EvalAltResult>> {
+        Err("database transactions are unsupported".into())
+    }
+
+    /// Commit the session's open transaction.
+    fn transaction_commit(&self) -> Result<(), Box<EvalAltResult>> {
+        Err("database transactions are unsupported".into())
+    }
+
+    /// Roll back the session's open transaction.
+    fn transaction_rollback(&self) -> Result<(), Box<EvalAltResult>> {
+        Err("database transactions are unsupported".into())
+    }
+
+    /// Begin a block transaction, which cannot be closed by manual commands.
+    fn transaction_begin_block(&self) -> Result<(), Box<EvalAltResult>> {
+        Err("block transactions are unsupported".into())
+    }
+
+    /// Finish the current block transaction.
+    fn transaction_finish_block(&self, _commit: bool) -> Result<(), Box<EvalAltResult>> {
+        Err("block transactions are unsupported".into())
+    }
 }
 
 struct GuardedBackend<F> {
@@ -396,8 +467,16 @@ impl<F> Backend for GuardedBackend<F>
 where
     F: Fn(&str, &Mutation) -> Result<(), Box<EvalAltResult>> + Send + Sync + 'static,
 {
+    fn model_names(&self) -> Result<Vec<String>, Box<EvalAltResult>> {
+        self.backend.model_names()
+    }
+
     fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>> {
         self.backend.model(name)
+    }
+
+    fn describe(&self, name: &str) -> Result<Vec<FieldInfo>, Box<EvalAltResult>> {
+        self.backend.describe(name)
     }
 
     fn read(
@@ -416,6 +495,26 @@ where
     ) -> Result<MutationResult, Box<EvalAltResult>> {
         (self.guard)(model, &mutation)?;
         self.backend.mutate(model, mutation)
+    }
+
+    fn transaction_begin(&self) -> Result<(), Box<EvalAltResult>> {
+        self.backend.transaction_begin()
+    }
+
+    fn transaction_commit(&self) -> Result<(), Box<EvalAltResult>> {
+        self.backend.transaction_commit()
+    }
+
+    fn transaction_rollback(&self) -> Result<(), Box<EvalAltResult>> {
+        self.backend.transaction_rollback()
+    }
+
+    fn transaction_begin_block(&self) -> Result<(), Box<EvalAltResult>> {
+        self.backend.transaction_begin_block()
+    }
+
+    fn transaction_finish_block(&self, commit: bool) -> Result<(), Box<EvalAltResult>> {
+        self.backend.transaction_finish_block(commit)
     }
 }
 
@@ -449,6 +548,28 @@ pub fn register(engine: &mut Engine, backend: Arc<dyn Backend>) -> Result<(), Pa
     register_with_limit(engine, backend, DEFAULT_ARRAY_LIMIT)
 }
 
+/// Register database syntax in read-only mode.
+///
+/// Reads and in-memory drafts remain available, but all database mutations
+/// through this registration are rejected before reaching the backend.
+/// This does not restrict direct access to the backend or database.
+pub fn register_read_only(
+    engine: &mut Engine,
+    backend: Arc<dyn Backend>,
+) -> Result<(), ParseError> {
+    register_read_only_with_limit(engine, backend, DEFAULT_ARRAY_LIMIT)
+}
+
+/// Register read-only database syntax with a maximum result array length.
+pub fn register_read_only_with_limit(
+    engine: &mut Engine,
+    backend: Arc<dyn Backend>,
+    array_limit: usize,
+) -> Result<(), ParseError> {
+    let backend = guard_mutations(backend, |_, _| Err("database is read-only".into()));
+    register_with_limit(engine, backend, array_limit)
+}
+
 /// Register database reads with a maximum filtered-result array length.
 ///
 /// The backend is asked for one extra row so the handler can distinguish a
@@ -476,6 +597,11 @@ pub fn register_with_limit(
     let keyed_delete_backend = Arc::clone(&backend);
     let filtered_delete_backend = Arc::clone(&backend);
     let all_delete_backend = Arc::clone(&backend);
+    let describe_backend = Arc::clone(&backend);
+    let begin_backend = Arc::clone(&backend);
+    let commit_backend = Arc::clone(&backend);
+    let rollback_backend = Arc::clone(&backend);
+    let transaction_backend = Arc::clone(&backend);
     syntax::register__rule(
         engine,
         move |context, captures| {
@@ -599,6 +725,99 @@ pub fn register_with_limit(
                     all: true,
                 },
             )
+        },
+        move |context, captures| {
+            let name = model_name(&captures)?;
+            let model = describe_backend.model(name)?;
+            let details = describe_backend.describe(name)?;
+            let width = model
+                .fields
+                .iter()
+                .map(|field| field.name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .max("Field".len());
+            let mut output = format!("{:<width$} | Info", "Field");
+            for field in &model.fields {
+                let info = details.iter().find(|detail| detail.name == field.name);
+                let script_type = match field.field_type {
+                    FieldType::Boolean => "bool",
+                    FieldType::Integer => "int",
+                    FieldType::Float => "float",
+                    FieldType::String => "string",
+                    FieldType::Date => "string (date)",
+                    FieldType::DateTime => "string (date/time)",
+                    FieldType::DateTimeWithOffset => "string (date/time with offset)",
+                    _ => "backend-specific",
+                };
+                let mut properties = vec![script_type.to_owned()];
+                if let Some(position) = model.key_fields.iter().position(|key| key == &field.name) {
+                    properties.push(format!("primary key {}", position + 1));
+                }
+                if let Some(nullable) = info.and_then(|detail| detail.nullable) {
+                    properties.push(if nullable { "nullable" } else { "not null" }.to_owned());
+                }
+                if let Some(has_default) = info.and_then(|detail| detail.has_default) {
+                    properties.push(
+                        if has_default {
+                            "default declared"
+                        } else {
+                            "no default"
+                        }
+                        .to_owned(),
+                    );
+                }
+                if info.and_then(|detail| detail.generated) == Some(true) {
+                    properties.push("generated".to_owned());
+                }
+                if let Some(required) = info.and_then(|detail| detail.insert_required) {
+                    properties.push(
+                        if required {
+                            "required on insert"
+                        } else {
+                            "optional on insert"
+                        }
+                        .to_owned(),
+                    );
+                }
+                output.push_str(&format!(
+                    "\n{:<width$} | {}",
+                    field.name,
+                    properties.join(", ")
+                ));
+            }
+            context.call_native_fn::<()>("print", (output,))?;
+            Ok(Dynamic::UNIT)
+        },
+        move |_, _| {
+            begin_backend.transaction_begin()?;
+            Ok(Dynamic::UNIT)
+        },
+        move |_, _| {
+            commit_backend.transaction_commit()?;
+            Ok(Dynamic::UNIT)
+        },
+        move |_, _| {
+            rollback_backend.transaction_rollback()?;
+            Ok(Dynamic::UNIT)
+        },
+        move |context, captures| {
+            let body = capture_expression(&captures, "body")?;
+            transaction_backend.transaction_begin_block()?;
+            match context.eval_expression_tree(body) {
+                Ok(value) => {
+                    transaction_backend.transaction_finish_block(true)?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    if let Err(rollback) = transaction_backend.transaction_finish_block(false) {
+                        return Err(
+                            format!("{error}; transaction rollback failed: {rollback}").into()
+                        );
+                    }
+                    Err(error)
+                }
+            }
         },
     )
 }

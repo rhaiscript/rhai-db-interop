@@ -1,0 +1,40 @@
+# AGENTS.md
+
+Database query syntax for [Rhai](https://github.com/rhaiscript/rhai), registered directly on a Rhai engine.
+
+## Read first
+
+- `DB-HANDOFF.md` is the master spec and current handoff. Keep it up to date after each slice. Do not weaken or change agreed syntax or semantics without reporting the conflict and getting a decision.
+- `README.md` for usage.
+
+## Related repositories
+
+- Rhai: <https://github.com/rhaiscript/rhai>. The syntax generator `rhai-syntax-gen` (`src/bin/`, feature `bin-features`) lives there. Do not modify it without coordination.
+- Rhai book: <https://rhai.rs/book/>
+- Rhai custom syntax: <https://rhai.rs/book/engine/custom-syntax.html>
+- `migration/rhai-console-integration.patch` is reference only; it is not built.
+
+## Layout
+
+- `src/db/database.ungram` is the grammar; `src/db/database.generated` is generated from it (check in both).
+- `src/db/mod.rs`, `src/db/expression.rs`: backend-neutral contract and expression translation.
+- `src/db/sea_orm.rs`: SeaORM 2.x adapter (feature `db-sea-orm`).
+- `tests/db/`: mock, SQLite and PostgreSQL tests.
+
+## Commands
+
+```sh
+rhai-syntax-gen --grammar src/db/database.ungram --output src/db/database.generated --check
+cargo test --features db-sea-orm --test db --locked
+cargo test --features db --test db --locked
+cargo clippy --features db-sea-orm --test db --locked -- -D warnings
+cargo fmt --all -- --check
+```
+
+PostgreSQL tests are `#[ignore]` and need `RHAI_TEST_POSTGRES_URL` (a dedicated database; the role must be able to create schemas). Run them with:
+
+```sh
+cargo test --features db-sea-orm --test db postgres_ -- --ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+```
+
+Cloud agents have no PostgreSQL: do not report those tests as passed; leave them to CI.
