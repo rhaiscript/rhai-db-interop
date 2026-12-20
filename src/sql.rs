@@ -1516,10 +1516,7 @@ pub(crate) fn mysql_date_add(date: Expr, amount: Expr, unit: DateUnit, subtract:
         DateUnit::Second => "SECOND",
     };
     let function = if subtract { "DATE_SUB" } else { "DATE_ADD" };
-    Expr::cust_with_exprs(
-        format!("{function}(?, INTERVAL ? {unit})"),
-        [date, amount],
-    )
+    Expr::cust_with_exprs(format!("{function}(?, INTERVAL ? {unit})"), [date, amount])
 }
 
 pub(crate) fn mysql_date_format(format: &str, is_datetime: bool) -> Result<String, String> {
