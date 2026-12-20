@@ -2,6 +2,7 @@
 name = "rhai-db-interop"
 version = "0.1.0"
 edition = "2021"
+autotests = false
 license = "MIT"
 description = "Database query syntax and backend integration for Rhai"
 repository = "https://github.com/rhaiscript/rhai-db-interop"
@@ -24,6 +25,10 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 sea-query-sqlx = { version = "0.9", default-features = false, features = ["with-chrono"], optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["std"], optional = true }
 chrono-tz = { version = "0.10.4", optional = true }
+
+[[test]]
+name = "db"
+path = "tests/main.rs"
 
 [dev-dependencies]
 tempfile = "3"
