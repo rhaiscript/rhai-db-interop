@@ -12,15 +12,15 @@ readme = "README.md"
 db-sea-orm = ["dep:sea-query", "dep:chrono", "dep:chrono-tz", "dep:sea-orm", "dep:tokio"]
 db-sqlx = ["dep:sea-query", "dep:chrono", "dep:chrono-tz", "dep:sqlx", "dep:sea-query-sqlx", "dep:tokio"]
 db-diesel = ["dep:sea-query", "dep:chrono", "dep:chrono-tz", "dep:diesel"]
-db-sqlite = ["diesel?/sqlite", "sea-orm?/sqlx-sqlite", "sqlx?/sqlite", "sea-query-sqlx?/sqlx-sqlite", "sea-query?/backend-sqlite"]
-db-postgres = ["diesel?/postgres", "sea-orm?/sqlx-postgres", "sqlx?/postgres", "sea-query-sqlx?/sqlx-postgres", "sea-query?/backend-postgres"]
+db-sqlite = ["diesel?/sqlite", "diesel?/r2d2", "sea-orm?/sqlx-sqlite", "sqlx?/sqlite", "sea-query-sqlx?/sqlx-sqlite", "sea-query?/backend-sqlite"]
+db-postgres = ["diesel?/postgres", "diesel?/r2d2", "sea-orm?/sqlx-postgres", "sqlx?/postgres", "sea-query-sqlx?/sqlx-postgres", "sea-query?/backend-postgres"]
 
 [dependencies]
 rhai = { version = "1.25", features = ["sync", "serde", "metadata", "internals"] }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
 sea-orm = { version = "2", default-features = false, features = ["runtime-tokio", "with-chrono"], optional = true }
 sea-query = { version = "1", default-features = false, features = ["backend-mysql", "with-chrono", "thread-safe"], optional = true }
-diesel = { version = "2.4.1", default-features = false, features = ["r2d2", "chrono"], optional = true }
+diesel = { version = "2.4.1", default-features = false, features = ["chrono"], optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "chrono"], optional = true }
 sea-query-sqlx = { version = "0.9", default-features = false, features = ["with-chrono"], optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["std"], optional = true }
