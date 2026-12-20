@@ -8,6 +8,8 @@ use diesel::connection::SimpleConnection;
 use diesel::r2d2::CustomizeConnection;
 use diesel::r2d2::{ConnectionManager, Pool};
 use diesel::sqlite::SqliteConnection;
+#[cfg(feature = "db-mysql")]
+use diesel::MysqlConnection;
 #[cfg(feature = "db-postgres")]
 use diesel::PgConnection;
 use rhai_db_interop::diesel::{DieselBackend, DieselPool};
@@ -17,6 +19,8 @@ pub enum DatabaseConnection {
     Sqlite(Pool<ConnectionManager<SqliteConnection>>),
     #[cfg(feature = "db-postgres")]
     Postgres(Pool<ConnectionManager<PgConnection>>),
+    #[cfg(feature = "db-mysql")]
+    MySql(Pool<ConnectionManager<MysqlConnection>>),
 }
 
 #[derive(Debug)]
@@ -114,6 +118,16 @@ impl Database {
                 .build(ConnectionManager::<PgConnection>::new(options.url))
                 .map(DatabaseConnection::Postgres);
         }
+        #[cfg(feature = "db-mysql")]
+        if options.url.starts_with("mysql") {
+            let url = match options.schema {
+                Some(schema) => format!("{}/{schema}", options.url.rsplit_once('/').unwrap().0),
+                None => options.url,
+            };
+            return Pool::builder()
+                .build(ConnectionManager::<MysqlConnection>::new(url))
+                .map(DatabaseConnection::MySql);
+        }
         let url = options.url.replace("sqlite::memory:", ":memory:");
         Pool::builder()
             .max_size(1)
@@ -143,6 +157,8 @@ impl DatabaseConnection {
             Self::Sqlite(pool) => run!(pool),
             #[cfg(feature = "db-postgres")]
             Self::Postgres(pool) => run!(pool),
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(pool) => run!(pool),
         }
     }
 
@@ -151,6 +167,8 @@ impl DatabaseConnection {
             Self::Sqlite(_) => DatabaseBackend::Sqlite,
             #[cfg(feature = "db-postgres")]
             Self::Postgres(_) => DatabaseBackend::Postgres,
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(_) => DatabaseBackend::MySql,
         }
     }
 
@@ -197,6 +215,8 @@ impl From<DatabaseConnection> for DieselPool {
             DatabaseConnection::Sqlite(pool) => pool.into(),
             #[cfg(feature = "db-postgres")]
             DatabaseConnection::Postgres(pool) => pool.into(),
+            #[cfg(feature = "db-mysql")]
+            DatabaseConnection::MySql(pool) => pool.into(),
         }
     }
 }

@@ -1,15 +1,14 @@
-//! Diesel adapter for SQLite and PostgreSQL connection pools.
+//! Diesel adapter for SQLite, PostgreSQL and MySQL connection pools.
 //!
 //! The application supplies its existing `r2d2` pool and describes each table
 //! with a [`DieselTable`], so Diesel's schema macros are not required. Requests
 //! are translated with `sea-query` from those definitions, bound as Diesel
 //! parameters and run synchronously on a pooled connection. Only the scalar
 //! types and functions implemented in the shared translator are supported;
-//! other requests return errors rather than being filtered in memory. MySQL is
-//! not supported by this adapter.
+//! other requests return errors rather than being filtered in memory.
 
-#[cfg(not(any(feature = "db-sqlite", feature = "db-postgres")))]
-compile_error!("`db-diesel` requires the `db-sqlite` and/or `db-postgres` feature");
+#[cfg(not(any(feature = "db-sqlite", feature = "db-postgres", feature = "db-mysql")))]
+compile_error!("`db-diesel` requires a database feature: `db-sqlite`, `db-postgres` or `db-mysql`");
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +20,8 @@ use chrono::Utc;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use diesel::connection::{LoadConnection, TransactionManager};
+#[cfg(feature = "db-mysql")]
+use diesel::mysql::{Mysql, MysqlConnection};
 #[cfg(feature = "db-postgres")]
 use diesel::pg::{Pg, PgConnection};
 use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
@@ -50,6 +51,15 @@ pub enum DieselPool {
     Sqlite(Pool<ConnectionManager<SqliteConnection>>),
     #[cfg(feature = "db-postgres")]
     Postgres(Pool<ConnectionManager<PgConnection>>),
+    #[cfg(feature = "db-mysql")]
+    MySql(Pool<ConnectionManager<MysqlConnection>>),
+}
+
+#[cfg(feature = "db-mysql")]
+impl From<Pool<ConnectionManager<MysqlConnection>>> for DieselPool {
+    fn from(pool: Pool<ConnectionManager<MysqlConnection>>) -> Self {
+        Self::MySql(pool)
+    }
 }
 
 #[cfg(feature = "db-sqlite")]
@@ -72,6 +82,8 @@ enum Conn {
     Sqlite(PooledConnection<ConnectionManager<SqliteConnection>>),
     #[cfg(feature = "db-postgres")]
     Postgres(PooledConnection<ConnectionManager<PgConnection>>),
+    #[cfg(feature = "db-mysql")]
+    MySql(PooledConnection<ConnectionManager<MysqlConnection>>),
 }
 
 impl DieselPool {
@@ -81,6 +93,8 @@ impl DieselPool {
             Self::Sqlite(_) => Dialect::Sqlite,
             #[cfg(feature = "db-postgres")]
             Self::Postgres(_) => Dialect::Postgres,
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(_) => Dialect::MySql,
         }
     }
 
@@ -90,6 +104,8 @@ impl DieselPool {
             Self::Sqlite(pool) => pool.get().map(Conn::Sqlite),
             #[cfg(feature = "db-postgres")]
             Self::Postgres(pool) => pool.get().map(Conn::Postgres),
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(pool) => pool.get().map(Conn::MySql),
         }
         .map_err(|error| format!("database connection is closed or unavailable: {error}"))
     }
@@ -173,11 +189,11 @@ impl DynQuery {
                         quote = None;
                     }
                 }
-                None if c == '\'' || c == '"' => {
+                None if c == '\'' || c == '"' || c == '`' => {
                     quote = Some(c);
                     current.push(c);
                 }
-                None if (dialect == Dialect::Sqlite && c == '?')
+                None if (matches!(dialect, Dialect::Sqlite | Dialect::MySql) && c == '?')
                     || (dialect == Dialect::Postgres
                         && c == '$'
                         && chars.peek().is_some_and(char::is_ascii_digit)) =>
@@ -256,6 +272,25 @@ impl QueryFragment<Pg> for DynQuery {
                     Bind::Timestamptz(v) => {
                         out.push_bind_param::<Nullable<diesel::sql_types::Timestamptz>, _>(v)
                     }
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "db-mysql")]
+impl QueryFragment<Mysql> for DynQuery {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Mysql>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        for (index, part) in self.parts.iter().enumerate() {
+            out.push_sql(part);
+            if let Some(bind) = self.binds.get(index) {
+                push_bind!(out, bind, {
+                    #[cfg(feature = "db-postgres")]
+                    Bind::Timestamptz(_) => Err(diesel::result::Error::QueryBuilderError(
+                        "offset timestamps are unsupported on MySQL".into(),
+                    )),
                 })?;
             }
         }
@@ -352,15 +387,73 @@ fn postgres_value<'a, R: Row<'a, Pg>>(
     })
 }
 
+#[cfg(feature = "db-mysql")]
+fn mysql_value<'a, R: Row<'a, Mysql>>(
+    row: &R,
+    name: &str,
+    ty: &ColumnType,
+) -> Result<Value, String> {
+    use diesel::sql_types::Unsigned;
+    Ok(match ty {
+        ColumnType::Boolean => Value::Bool(read::<Mysql, _, Nullable<Bool>, _>(row, name)?),
+        ColumnType::TinyInteger | ColumnType::SmallInteger => {
+            Value::SmallInt(read::<Mysql, _, Nullable<SmallInt>, _>(row, name)?)
+        }
+        ColumnType::Integer => Value::Int(read::<Mysql, _, Nullable<Integer>, _>(row, name)?),
+        ColumnType::BigInteger => Value::BigInt(read::<Mysql, _, Nullable<BigInt>, _>(row, name)?),
+        ColumnType::TinyUnsigned | ColumnType::SmallUnsigned => {
+            Value::SmallUnsigned(read::<Mysql, _, Nullable<Unsigned<SmallInt>>, _>(
+                row, name,
+            )?)
+        }
+        ColumnType::Unsigned => {
+            Value::Unsigned(read::<Mysql, _, Nullable<Unsigned<Integer>>, _>(row, name)?)
+        }
+        ColumnType::BigUnsigned => {
+            Value::BigUnsigned(read::<Mysql, _, Nullable<Unsigned<BigInt>>, _>(row, name)?)
+        }
+        ColumnType::Float => Value::Float(read::<Mysql, _, Nullable<Float>, _>(row, name)?),
+        ColumnType::Double => Value::Double(read::<Mysql, _, Nullable<Double>, _>(row, name)?),
+        ColumnType::Char(_) | ColumnType::String(_) | ColumnType::Text => {
+            Value::String(read::<Mysql, _, Nullable<Text>, _>(row, name)?)
+        }
+        ColumnType::Date => Value::ChronoDate(read::<Mysql, _, Nullable<Date>, _>(row, name)?),
+        ColumnType::DateTime | ColumnType::Timestamp => {
+            Value::ChronoDateTime(read::<Mysql, _, Nullable<Timestamp>, _>(row, name)?)
+        }
+        _ => return Err(format!("unsupported Diesel result type for field `{name}`")),
+    })
+}
+
 enum Output {
     Count(u64),
     Records(Vec<Map>),
     Affected(u64),
 }
 
+// Load the rows of a query as records.
+macro_rules! load_records {
+    ($ty:ty, $value:ident, $conn:ident, $query:ident, $table:ident) => {{
+        let mut records = Vec::new();
+        for row in <$ty as LoadConnection>::load($conn, $query).map_err(db_error)? {
+            let row = row.map_err(db_error)?;
+            let mut record = Map::new();
+            for column in &$table.columns {
+                let native = $value(&row, &column.name, &column.column_type)?;
+                record.insert(
+                    column.name.as_str().into(),
+                    sql::value_to_dynamic(native, &column.name)?,
+                );
+            }
+            records.push(record);
+        }
+        Ok(Output::Records(records))
+    }};
+}
+
 // Run one planned statement on a connection of a specific database.
 macro_rules! database_run {
-    ($name:ident, $conn:ty, $value:ident) => {
+    ($name:ident, $conn:ty, $value:ident, $generated:expr) => {
         fn $name(
             conn: &mut $conn,
             query: DynQuery,
@@ -386,20 +479,15 @@ macro_rules! database_run {
                         .map_err(|_| "database returned a negative count".to_owned())
                 }
                 Outcome::Record | Outcome::Records | Outcome::Inserted => {
-                    let mut records = Vec::new();
-                    for row in <$conn as LoadConnection>::load(conn, query).map_err(db_error)? {
-                        let row = row.map_err(db_error)?;
-                        let mut record = Map::new();
-                        for column in &table.columns {
-                            let native = $value(&row, &column.name, &column.column_type)?;
-                            record.insert(
-                                column.name.as_str().into(),
-                                sql::value_to_dynamic(native, &column.name)?,
-                            );
-                        }
-                        records.push(record);
-                    }
-                    Ok(Output::Records(records))
+                    load_records!($conn, $value, conn, query, table)
+                }
+                Outcome::InsertedReadback(readback) => {
+                    RunQueryDsl::execute(query, conn).map_err(db_error)?;
+                    let generated: u64 = $generated(&mut *conn)?;
+                    let dialect = Dialect::MySql;
+                    let (sql, values) = readback.select(table, generated)?.build(dialect)?;
+                    let query = DynQuery::new(&sql, values, dialect)?;
+                    load_records!($conn, $value, conn, query, table)
                 }
             }
         }
@@ -407,9 +495,44 @@ macro_rules! database_run {
 }
 
 #[cfg(feature = "db-sqlite")]
-database_run!(sqlite_run, SqliteConnection, sqlite_value);
+database_run!(
+    sqlite_run,
+    SqliteConnection,
+    sqlite_value,
+    |_: &mut SqliteConnection| Ok::<u64, String>(0)
+);
 #[cfg(feature = "db-postgres")]
-database_run!(postgres_run, PgConnection, postgres_value);
+database_run!(
+    postgres_run,
+    PgConnection,
+    postgres_value,
+    |_: &mut PgConnection| Ok::<u64, String>(0)
+);
+#[cfg(feature = "db-mysql")]
+database_run!(
+    mysql_run,
+    MysqlConnection,
+    mysql_value,
+    mysql_last_insert_id
+);
+
+// The id generated by the last insert on this connection.
+#[cfg(feature = "db-mysql")]
+fn mysql_last_insert_id(conn: &mut MysqlConnection) -> Result<u64, String> {
+    use diesel::sql_types::Unsigned;
+    let query = DynQuery::new(
+        "SELECT LAST_INSERT_ID()",
+        sea_query::Values(Vec::new()),
+        Dialect::MySql,
+    )?;
+    let mut rows = <MysqlConnection as LoadConnection>::load(conn, query).map_err(db_error)?;
+    let row = rows
+        .next()
+        .ok_or_else(|| "database returned no generated id".to_owned())?
+        .map_err(db_error)?;
+    row.get_value::<Unsigned<BigInt>, u64, _>(0usize)
+        .map_err(|error| format!("cannot read generated id: {error}"))
+}
 
 impl Conn {
     fn run(
@@ -423,6 +546,8 @@ impl Conn {
             Self::Sqlite(conn) => sqlite_run(conn, query, table, outcome),
             #[cfg(feature = "db-postgres")]
             Self::Postgres(conn) => postgres_run(conn, query, table, outcome),
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(conn) => mysql_run(conn, query, table, outcome),
         }
     }
 
@@ -435,6 +560,10 @@ impl Conn {
             #[cfg(feature = "db-postgres")]
             Self::Postgres(conn) => {
                 <PgConnection as Connection>::TransactionManager::begin_transaction(&mut **conn)
+            }
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(conn) => {
+                <MysqlConnection as Connection>::TransactionManager::begin_transaction(&mut **conn)
             }
         }
         .map_err(db_error)
@@ -456,6 +585,8 @@ impl Conn {
             Self::Sqlite(conn) => finish!(conn, SqliteConnection),
             #[cfg(feature = "db-postgres")]
             Self::Postgres(conn) => finish!(conn, PgConnection),
+            #[cfg(feature = "db-mysql")]
+            Self::MySql(conn) => finish!(conn, MysqlConnection),
         }
         .map_err(|error| {
             if commit {
@@ -689,7 +820,10 @@ impl Backend for DieselBackend {
             self.timezone,
             "Diesel",
         )?;
-        let inserted = matches!(plan.outcome, Outcome::Inserted);
+        let inserted = matches!(
+            plan.outcome,
+            Outcome::Inserted | Outcome::InsertedReadback(_)
+        );
         Ok(match self.run(table, plan)? {
             Output::Affected(count) => MutationResult::Count(count),
             Output::Records(mut records) if inserted => {

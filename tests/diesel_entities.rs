@@ -161,6 +161,21 @@ async fn select_users(
         email: Option<String>,
     }
 
+    #[cfg(feature = "db-mysql")]
+    #[derive(diesel::QueryableByName)]
+    struct MySqlRow {
+        #[diesel(sql_type = Integer)]
+        id: i32,
+        #[diesel(sql_type = Text)]
+        name: String,
+        #[diesel(sql_type = Integer)]
+        age: i32,
+        #[diesel(sql_type = Bool)]
+        active: bool,
+        #[diesel(sql_type = Nullable<Text>)]
+        email: Option<String>,
+    }
+
     let sql = format!("SELECT id, name, age, active, email FROM users {filter} ORDER BY id");
     match db {
         DatabaseConnection::Sqlite(pool) => {
@@ -182,6 +197,21 @@ async fn select_users(
             let mut conn = pool.get().unwrap();
             Ok(diesel::sql_query(sql)
                 .load::<PgRow>(&mut conn)?
+                .into_iter()
+                .map(|row| UserRow {
+                    id: row.id,
+                    name: row.name,
+                    age: row.age,
+                    active: row.active,
+                    email: row.email,
+                })
+                .collect())
+        }
+        #[cfg(feature = "db-mysql")]
+        DatabaseConnection::MySql(pool) => {
+            let mut conn = pool.get().unwrap();
+            Ok(diesel::sql_query(sql)
+                .load::<MySqlRow>(&mut conn)?
                 .into_iter()
                 .map(|row| UserRow {
                     id: row.id,
