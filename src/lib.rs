@@ -14,6 +14,14 @@ use std::sync::Arc;
 use rhai::{Dynamic, Engine, EvalAltResult, Map, ParseError};
 
 pub mod console;
+#[cfg(any(
+    all(feature = "db-sea-orm", feature = "db-sqlx"),
+    all(feature = "db-sea-orm", feature = "db-diesel"),
+    all(feature = "db-sqlx", feature = "db-diesel")
+))]
+compile_error!(
+    "enable only one adapter feature: `db-sea-orm`, `db-sqlx` or `db-diesel` (one backend per engine)"
+);
 #[cfg(feature = "db-diesel")]
 pub mod diesel;
 mod expression;
