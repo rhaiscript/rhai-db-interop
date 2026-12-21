@@ -11,20 +11,21 @@ compile_error!(
     "`db-sea-orm` requires a database feature: `db-sqlite`, `db-postgres` or `db-mysql`"
 );
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 use chrono_tz::Tz;
 use rhai::{Dynamic, EvalAltResult, Map};
 use sea_orm::sea_query::{ColumnRef, Expr, ExprTrait, Value};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ColumnType, ConnectionTrait, DatabaseBackend,
-    DatabaseConnection, DatabaseTransaction, EntityTrait, IdenStatic, Iterable, ModelTrait,
-    PaginatorTrait, PrimaryKeyToColumn, PrimaryKeyTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    DatabaseConnection, DatabaseTransaction, EntityTrait, IdenStatic, Iterable, LoaderTrait,
+    ModelTrait, PaginatorTrait, PrimaryKeyToColumn, PrimaryKeyTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
 };
 
 use super::sql::{self, Columns, Dialect};
@@ -78,9 +79,119 @@ trait RegisteredModel: Send + Sync {
         mutation: Mutation,
         timezone: Tz,
     ) -> Result<Query, String>;
+    // The loader is a `RelationLoader<E>` behind `Any`; a mismatch is an error.
+    fn add_relation(&self, name: String, loader: Box<dyn Any>) -> Result<(), String>;
 }
 
-struct Entity<E>(PhantomData<E>);
+// Loads one relation for every parent through SeaORM's batch loaders and
+// returns one Rhai value per parent: an array (has-many) or a map or unit (has-one).
+type RelationLoader<E> = Arc<
+    dyn Fn(
+            Arc<Vec<<E as EntityTrait>::Model>>,
+            QueryConnection,
+            usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Dynamic>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct Entity<E: EntityTrait> {
+    relations: RwLock<HashMap<String, RelationLoader<E>>>,
+    marker: PhantomData<E>,
+}
+
+impl<E: EntityTrait> Entity<E> {
+    fn new() -> Self {
+        Self {
+            relations: RwLock::new(HashMap::new()),
+            marker: PhantomData,
+        }
+    }
+}
+
+fn load_many<E, R>() -> RelationLoader<E>
+where
+    E: EntityTrait + sea_orm::Related<R>,
+    E::Model: Send + Sync + 'static,
+    R: EntityTrait,
+    R::Model: Send + Sync + 'static,
+{
+    Arc::new(|parents, db, cap| {
+        Box::pin(async move {
+            validate_result_types::<R>(dialect(database_dialect(&db)?)?)?;
+            let loaded = match &db {
+                QueryConnection::Pool(db) => (*parents).load_many(R::find(), db).await,
+                QueryConnection::Transaction(db) => {
+                    (*parents).load_many(R::find(), db.as_ref()).await
+                }
+            }
+            .map_err(|error| error.to_string())?;
+            loaded
+                .into_iter()
+                .map(|children| {
+                    if children.len() > cap {
+                        return Err(format!("related rows exceed the array limit of {cap}"));
+                    }
+                    children
+                        .iter()
+                        .map(|child| record::<R>(child).map(Dynamic::from))
+                        .collect::<Result<rhai::Array, _>>()
+                        .map(Dynamic::from)
+                })
+                .collect()
+        })
+    })
+}
+
+fn load_one<E, R>() -> RelationLoader<E>
+where
+    E: EntityTrait + sea_orm::Related<R>,
+    E::Model: Send + Sync + 'static,
+    R: EntityTrait,
+    R::Model: Send + Sync + 'static,
+{
+    Arc::new(|parents, db, _| {
+        Box::pin(async move {
+            validate_result_types::<R>(dialect(database_dialect(&db)?)?)?;
+            let loaded = match &db {
+                QueryConnection::Pool(db) => (*parents).load_one(R::find(), db).await,
+                QueryConnection::Transaction(db) => {
+                    (*parents).load_one(R::find(), db.as_ref()).await
+                }
+            }
+            .map_err(|error| error.to_string())?;
+            loaded
+                .into_iter()
+                .map(|child| {
+                    child.map_or(Ok(Dynamic::UNIT), |child| {
+                        record::<R>(&child).map(Dynamic::from)
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
+// Records for the parents, each with the loaded relations under their names.
+async fn records_with<E: EntityTrait>(
+    models: Vec<E::Model>,
+    loaders: &[(String, RelationLoader<E>)],
+    db: &QueryConnection,
+    cap: usize,
+) -> Result<Vec<Map>, String> {
+    let mut records = models
+        .iter()
+        .map(record::<E>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let models = Arc::new(models);
+    for (name, loader) in loaders {
+        let values = loader(Arc::clone(&models), db.clone(), cap).await?;
+        for (record, value) in records.iter_mut().zip(values) {
+            record.insert(name.as_str().into(), value);
+        }
+    }
+    Ok(records)
+}
 
 impl<E> RegisteredModel for Entity<E>
 where
@@ -88,6 +199,21 @@ where
     E::Model: Send + Sync + 'static,
     E::ActiveModel: Send + 'static,
 {
+    fn add_relation(&self, name: String, loader: Box<dyn Any>) -> Result<(), String> {
+        if E::Column::iter().any(|column| column.as_str() == name) {
+            return Err(format!("relation `{name}` collides with a column name"));
+        }
+        let loader = loader
+            .downcast::<RelationLoader<E>>()
+            .map_err(|_| "relation does not belong to this model".to_owned())?;
+        let mut relations = self.relations.write().map_err(|error| error.to_string())?;
+        if relations.contains_key(&name) {
+            return Err(format!("relation `{name}` is already registered"));
+        }
+        relations.insert(name, *loader);
+        Ok(())
+    }
+
     fn metadata(&self) -> Model {
         Model {
             fields: E::Column::iter()
@@ -127,6 +253,30 @@ where
         timezone: Tz,
     ) -> Result<Query, String> {
         let dialect = database_dialect(&db)?;
+        let (read, loaders, max_related) = match read {
+            Read::With {
+                read,
+                relations,
+                max_related,
+            } => {
+                if matches!(*read, Read::Count(_) | Read::With { .. }) {
+                    return Err("`with` applies only to record reads".into());
+                }
+                let known = self.relations.read().map_err(|error| error.to_string())?;
+                let loaders = relations
+                    .into_iter()
+                    .map(|name| {
+                        known
+                            .get(&name)
+                            .cloned()
+                            .map(|loader| (name.clone(), loader))
+                            .ok_or_else(|| format!("unknown relation `{name}`"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (*read, loaders, max_related)
+            }
+            read => (read, Vec::new(), 0),
+        };
         if let Read::Count(condition) = read {
             let query = E::find().filter(expression::<E>(&condition, None, dialect, timezone)?);
             return Ok(Box::pin(async move {
@@ -139,7 +289,9 @@ where
         validate_result_types::<E>(self::dialect(dialect)?)?;
         let mut query = E::find();
         let keyed = match read {
-            Read::Count(_) => unreachable!("count reads return before building an entity query"),
+            Read::Count(_) | Read::With { .. } => {
+                unreachable!("count and relation reads are handled before building the query")
+            }
             Read::Key(values) => {
                 // SeaORM's primary-key iteration supplies the declared order;
                 // bind every component rather than treating a partial key as a filter.
@@ -209,13 +361,13 @@ where
                 let model = execute_on!(query, one, db)
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| "record not found".to_owned())?;
-                Ok(JobOutput::Read(ReadResult::Record(record::<E>(&model)?)))
+                let mut records =
+                    records_with::<E>(vec![model], &loaders, &db, max_related).await?;
+                let record = records.pop().ok_or("record not found")?;
+                Ok(JobOutput::Read(ReadResult::Record(record)))
             } else {
                 let models = execute_on!(query, all, db).map_err(|error| error.to_string())?;
-                let records = models
-                    .iter()
-                    .map(record::<E>)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let records = records_with::<E>(models, &loaders, &db, max_related).await?;
                 Ok(JobOutput::Read(ReadResult::Records(records)))
             }
         }))
@@ -340,6 +492,9 @@ where
                             has_filter = true;
                         }
                         Read::Count(_) => return Err("a count cannot be a write target".into()),
+                        Read::With { .. } => {
+                            return Err("a write target cannot load relations".into())
+                        }
                     }
                 }
                 if !all && !has_filter {
@@ -397,6 +552,9 @@ where
                             has_filter = true;
                         }
                         Read::Count(_) => return Err("a count cannot be a write target".into()),
+                        Read::With { .. } => {
+                            return Err("a write target cannot load relations".into())
+                        }
                     }
                 }
                 if !all && !has_filter {
@@ -662,7 +820,7 @@ impl SeaOrmBackend {
         if self.models.contains_key(&name) {
             return Err(format!("database model `{name}` is already registered"));
         }
-        let entity = Entity::<E>(PhantomData);
+        let entity = Entity::<E>::new();
         let metadata = entity.metadata();
         if metadata.key_fields.is_empty() || metadata.key_fields.len() > 16 {
             return Err(format!(
@@ -671,6 +829,54 @@ impl SeaOrmBackend {
         }
         self.models.insert(name, Arc::new(entity));
         Ok(())
+    }
+
+    /// Register a has-many relation of `model`, loaded by `with` as an array of
+    /// maps under `relation`, using SeaORM's batch loader for `E: Related<R>`.
+    ///
+    /// The relation name must not collide with a column or another relation of
+    /// the model. A relation returning more rows than the array limit for any
+    /// parent is an error.
+    pub fn register_has_many<E, R>(
+        &mut self,
+        model: &str,
+        relation: impl Into<String>,
+    ) -> Result<(), String>
+    where
+        E: EntityTrait + sea_orm::Related<R> + Send + Sync + 'static,
+        E::Model: Send + Sync + 'static,
+        R: EntityTrait,
+        R::Model: Send + Sync + 'static,
+    {
+        self.add_relation(model, relation.into(), Box::new(load_many::<E, R>()))
+    }
+
+    /// Register a has-one or belongs-to relation of `model`, loaded by `with` as
+    /// a map, or `()` when there is no related row.
+    pub fn register_has_one<E, R>(
+        &mut self,
+        model: &str,
+        relation: impl Into<String>,
+    ) -> Result<(), String>
+    where
+        E: EntityTrait + sea_orm::Related<R> + Send + Sync + 'static,
+        E::Model: Send + Sync + 'static,
+        R: EntityTrait,
+        R::Model: Send + Sync + 'static,
+    {
+        self.add_relation(model, relation.into(), Box::new(load_one::<E, R>()))
+    }
+
+    fn add_relation(
+        &mut self,
+        model: &str,
+        relation: String,
+        loader: Box<dyn Any>,
+    ) -> Result<(), String> {
+        self.models
+            .get(model)
+            .ok_or_else(|| format!("unknown database model `{model}`"))?
+            .add_relation(relation, loader)
     }
 }
 

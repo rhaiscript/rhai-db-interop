@@ -259,7 +259,7 @@ grammar**.
 !@users where active exists
 ```
 
-`with` (relations) is specified in Phase 6.
+`with` (relations) is specified in Phase 6 (implemented for SeaORM).
 
 Clause order is source → restriction → ordering/with → offset → shape →
 action. `order` must precede `offset`, `limit`, and shape clauses. `first`,
@@ -871,11 +871,21 @@ Design notes:
   than hand-built joins.
 - Backends without relation support fail the `with` keyword with an explicit
   unsupported-operation error.
-- Undecided: result shape (nested array/map under the relation name), caps on
-  related rows (apply the array cap per relation and error on overflow), and
-  interaction with `first`/`limit`/`count` (reject `with` for `count`/`exists`).
-- Needs `Model` metadata for relations, the `with` rule in the grammar
-  (bounded repetition of `$ident$`, limit around 8), and tests on SQLite.
+- **Status: implemented for SeaORM (SQLite tested); SQLx and Diesel reject it.**
+  Decisions: each returned record gains one key per relation (has-many: array
+  of maps; has-one/belongs-to: map or `()`); each has-many relation is capped
+  at the array limit per parent record with an error on overflow (checked after
+  the batch load, so the rows are loaded first); no per-relation `limit`
+  syntax; `with` is allowed on keyed reads and `first`/`last`/`limit`/`tail`,
+  rejected with `count`/`exists` and writes. Names are unique, at most 8.
+- Implementation: `Read::With { read, relations, max_related }` wraps the
+  parent read (the parser sets `max_related` to the array limit). SeaORM
+  registers relations with `register_has_many::<E, R>(model, name)` and
+  `register_has_one::<E, R>(model, name)` (require `E: Related<R>`) and loads
+  them with `LoaderTrait::load_many`/`load_one`; names cannot collide with
+  columns. Related reads are separate queries, so they are consistent only
+  inside a transaction. `src/plan.rs` rejects `With` for SQLx/Diesel.
+  Tests: `tests/relations.rs`. Docs updated.
 
 ### Lazy relations
 

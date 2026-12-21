@@ -15,6 +15,8 @@ mod diesel_entities;
 mod mock;
 #[cfg(feature = "db-sea-orm")]
 mod regex;
+#[cfg(all(feature = "db-sea-orm", feature = "db-sqlite"))]
+mod relations;
 #[cfg(feature = "db-sea-orm")]
 mod sea_orm;
 #[cfg(all(feature = "db-sqlx", feature = "db-sqlite"))]

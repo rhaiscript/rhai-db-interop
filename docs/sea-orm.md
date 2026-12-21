@@ -55,6 +55,15 @@ db::register(&mut engine, Arc::new(backend))?;
 
 - The first argument is the script-facing name; duplicates are rejected.
 - Entities need 1–16 key fields.
+- Relations for `with` are registered after both entities, using SeaORM's `Related` impls and
+  batch loaders:
+
+  ```rust,ignore
+  backend.register_has_many::<authors::Entity, posts::Entity>("authors", "posts")?; // @authors::all with posts
+  backend.register_has_one::<posts::Entity, authors::Entity>("posts", "author")?;   // @posts[1] with author
+  ```
+
+  The relation name must not match a column or another relation of that model.
 - Models with unsupported result field types reject inserts before writing.
 - JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
 - PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).

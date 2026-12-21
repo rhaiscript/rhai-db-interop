@@ -5,20 +5,21 @@
 
 // Keyed reads return one record; the bracket expressions follow primary-key order.
 // Composite keys have at most 16 components.
-Lookup = '@' model:'$ident$' ('.' dot_key:'$ident$' | BracketKey)
+Lookup = '@' model:'$ident$' ('.' dot_key:'$ident$' | BracketKey) With?
 
+// `with` loads named relations (up to 8) into each returned record.
 // Reads select either every row (`::all`) or the rows matching a filter, then
 // may add an order (up to 32 fields; use `-field` or `field desc`), an offset, and
 // a shape. `first`/`last` return one record (or `()`), `limit n`/`tail n`
 // return n records in the selected order, and `count`/`exists` return a
 // number/boolean.
 Find = '@' model:'$ident$' (Filter | All)
- Order? Offset? Shape?
+ Order? With? Offset? Shape?
 
 // Reads may omit `::all` when an order, offset or shape follows. A bare
 // `@users` is not valid, and writes always require `::all`.
 FindAll = '@' model:'$ident$'
- (Order Offset? Shape? | Offset Shape? | Shape)
+ (Order With? Offset? Shape? | With Offset? Shape? | Offset Shape? | Shape)
 
 // Drafts are in-memory maps; an optional `=> patch` seeds their fields.
 Draft = '@' model:'$ident$' '::' 'new' Patch?
@@ -50,6 +51,7 @@ BracketKey = '[' key:'$expr$' (',' key:'$expr$'){0,15} ']'
 Filter = 'where' filter:'$expr$'
 All = '::' 'all'
 Order = 'order' (sort:('+' field:'$ident$') | sort:('-' field:'$ident$') | sort:(field:'$ident$' direction:('asc' | 'desc')?)) (',' (sort:('+' field:'$ident$') | sort:('-' field:'$ident$') | sort:(field:'$ident$' direction:('asc' | 'desc')?))){0,31}
+With = 'with' relation:'$ident$' (',' relation:'$ident$'){0,7}
 Offset = 'offset' offset:'$expr$'
 Shape = first:'first' | last:'last' | 'limit' limit:'$expr$' | 'tail' tail:'$expr$' | count:'count' | exists:'exists'
 Patch = '=>' patch:'$expr$'

@@ -32,6 +32,7 @@ The crate itself (no feature flags) provides the backend-neutral syntax. An appl
 | `::all` | Required for unfiltered writes. Literal `where true` (including `(true)`) is rejected for reads and writes |
 | Standalone filter names | Must be database columns, not Rhai variables or constants. Variables can still supply values (`where age > minimum`) |
 | Explicit tautologies | `where cond == true` is allowed and can match every row |
+| `with` (SeaORM only) | `with a, b` (up to 8, no duplicates) follows `order` and precedes `offset`/shape. Allowed on keyed, filtered and `first`/`last`/`limit`/`tail` reads; rejected with `count`/`exists` and writes. Each record gains one key per relation: an array of maps (has-many) or a map/`()` (has-one, belongs-to). More than the row cap of related rows for one parent is an error. Unknown relations error; SQLx and Diesel reject `with` |
 
 An operator following an order field can instead parse as a Rhai operation on the query result, so
 the read may run before that operation succeeds or fails.

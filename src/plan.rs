@@ -337,6 +337,7 @@ fn write_filters(
             )?]
         }
         Some(Read::Count(_)) => return Err("a count cannot be a write target".into()),
+        Some(Read::With { .. }) => return Err("a write target cannot load relations".into()),
     };
     if !all && filters.is_empty() {
         return Err(format!("unrestricted {action} requires `all`"));
@@ -380,6 +381,11 @@ pub(crate) fn read_plan(
     let mut select = select_statement(table);
     let outcome = match read {
         Read::Count(_) => unreachable!("count reads return before building a select"),
+        Read::With { .. } => {
+            return Err(format!(
+                "the `with` clause is unsupported by the {adapter} adapter"
+            ))
+        }
         Read::Key(values) => {
             for filter in key_filters(table, values, timezone)? {
                 select.and_where(filter);
