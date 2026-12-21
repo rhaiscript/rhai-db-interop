@@ -572,6 +572,87 @@ fn lazy_relations_capture_values_and_extend_on_execution() {
 }
 
 #[test]
+fn lazy_relations_combine_with_positional_shapes_and_validate_early() {
+    let (engine, backend) = setup();
+    let last = |backend: &TestBackend| match backend.requests.lock().unwrap().last().cloned() {
+        Some((_, Read::Selection(selection))) => selection,
+        other => panic!("expected selection, got {other:?}"),
+    };
+    let fields = |selection: &db::Selection| {
+        selection
+            .order
+            .iter()
+            .map(|key| (key.field.clone(), key.direction))
+            .collect::<Vec<_>>()
+    };
+
+    // The relation's order and offset feed the shape, with key tie-breakers.
+    engine
+        .run("let q = @@users where age > 1 order -age offset 1; @(q) limit 5")
+        .unwrap();
+    let selection = last(&backend);
+    assert_eq!(selection.offset, Some(1));
+    assert_eq!(selection.limit, Some(5));
+    assert_eq!(
+        fields(&selection),
+        [
+            ("age".to_owned(), db::SortDirection::Desc),
+            ("id".to_owned(), db::SortDirection::Asc)
+        ]
+    );
+
+    // `last` reverses the relation's order; a relation offset cannot combine with it.
+    engine
+        .run("let q = @@users where age > 1 order age; @(q) last")
+        .unwrap();
+    let selection = last(&backend);
+    assert_eq!(selection.limit, Some(1));
+    assert_eq!(
+        fields(&selection),
+        [
+            ("age".to_owned(), db::SortDirection::Desc),
+            ("id".to_owned(), db::SortDirection::Desc)
+        ]
+    );
+    // The extension supplies the order when the relation has none.
+    engine
+        .run("let q = @@users where age > 1; @(q) order name first")
+        .unwrap();
+    assert_eq!(fields(&last(&backend))[0].0, "name");
+    let count = backend.requests.lock().unwrap().len();
+    assert!(engine
+        .run("let q = @@users where age > 1 offset 1; @(q) last")
+        .is_err());
+    assert_eq!(backend.requests.lock().unwrap().len(), count);
+
+    // Mistakes surface when the relation is built, before any read.
+    for script in [
+        "@@users where missing > 1",
+        "@@users::all order missing",
+        "@@users::all order age, age",
+        "@@users::all offset -1",
+        "@@missing where age > 1",
+        "@@users where true",
+    ] {
+        assert!(engine.run(script).is_err(), "{script}");
+    }
+    assert_eq!(backend.requests.lock().unwrap().len(), count);
+}
+
+#[test]
+fn lazy_relations_work_in_read_only_registrations_and_rerun() {
+    let mut engine = Engine::new();
+    let backend = Arc::new(TestBackend::default());
+    db::register_read_only(&mut engine, backend.clone()).unwrap();
+    engine
+        .run("let q = @@users where age > 1; @(q); @(q) where active; @(q)")
+        .unwrap();
+    assert_eq!(backend.requests.lock().unwrap().len(), 3);
+    assert!(engine.run("@users::all do delete").is_err());
+    assert!(backend.mutations.lock().unwrap().is_empty());
+}
+
+#[test]
 fn key_forms_leave_following_access_to_rhai() {
     let (engine, backend) = setup();
     assert_eq!(

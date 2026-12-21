@@ -1109,6 +1109,49 @@ fn sqlite_iso_date_reads_and_writes() {
 }
 
 #[test]
+fn sqlite_lazy_relations_order_cap_and_run_in_transactions() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_db, shared) = runtime.block_on(setup());
+    let engine = engine(shared, 2);
+    // The relation's order and offset apply; an extension adds the shape.
+    let ages: Vec<i64> = engine
+        .eval::<rhai_db_interop::rhai::Array>(
+            "let q = @@users where active order age; @(q) limit 2",
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.clone_cast::<Map>()["age"].as_int().unwrap())
+        .collect();
+    assert_eq!(ages, [18, 30]);
+    assert_eq!(
+        engine
+            .eval::<i64>("let q = @@users::all order -age offset 1; (@(q) first).age")
+            .unwrap(),
+        18
+    );
+    // Three rows exceed the cap of two, with or without a lazy relation.
+    assert!(engine
+        .eval::<Dynamic>("let q = @@users::all; @(q)")
+        .unwrap_err()
+        .to_string()
+        .contains("array limit"));
+    // A relation built outside a transaction reads inside it.
+    let backend = runtime.block_on(transaction_backend());
+    let engine = self::engine(Arc::new(backend.session()), 2);
+    assert_eq!(
+        engine
+            .eval::<i64>(
+                "let q = @@users where id == 42; \
+                 @>begin; @users[42] do update age = 31; \
+                 let age = (@(q) first).age; @>rollback; age"
+            )
+            .unwrap(),
+        31
+    );
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 30);
+}
+
+#[test]
 fn sqlite_selection_order_limit_and_offset() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
