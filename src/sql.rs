@@ -7,6 +7,7 @@
 use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use chrono_tz::Tz;
 use rhai::Dynamic;
+#[cfg(feature = "db-postgres")]
 use sea_query::extension::postgres::PgBinOper;
 use sea_query::{
     Alias, ArrayType, BinOper, ColumnRef, ColumnType, Expr, ExprTrait, Func, LikeExpr,
@@ -21,6 +22,28 @@ pub(crate) enum Dialect {
     Sqlite,
     Postgres,
     MySql,
+}
+
+fn postgres_ilike() -> Result<BinOper, String> {
+    #[cfg(feature = "db-postgres")]
+    {
+        Ok(BinOper::PgOperator(PgBinOper::ILike))
+    }
+    #[cfg(not(feature = "db-postgres"))]
+    {
+        Err("PostgreSQL support is not enabled".into())
+    }
+}
+
+fn postgres_regex() -> Result<BinOper, String> {
+    #[cfg(feature = "db-postgres")]
+    {
+        Ok(BinOper::PgOperator(PgBinOper::Regex))
+    }
+    #[cfg(not(feature = "db-postgres"))]
+    {
+        Err("PostgreSQL support is not enabled".into())
+    }
 }
 
 /// Column metadata for the registered model a request targets.
@@ -203,13 +226,18 @@ pub(crate) fn validate_numeric(cols: &dyn Columns, condition: &Condition) -> Res
     match condition {
         Condition::Field(name) => {
             let ty = cols.column_type(name)?;
-            if matches!(common_type(&ty), FieldType::Integer | FieldType::Float) {
+            if matches!(
+                common_type(&ty),
+                FieldType::Integer | FieldType::Float | FieldType::Decimal
+            ) {
                 Ok(())
             } else {
                 Err(format!("arithmetic requires a numeric field, got `{name}`"))
             }
         }
         Condition::Value(value) if value.is_int() || value.is_float() || value.is_unit() => Ok(()),
+        #[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+        Condition::Value(value) if value.is::<rust_decimal::Decimal>() => Ok(()),
         Condition::Binary {
             op:
                 Operator::Add
@@ -866,7 +894,7 @@ pub(crate) fn expression(
                             // LIKE NULL remains unknown, including under NOT.
                             Ok(haystack.binary(
                                 if *function == Function::ILike && dialect == Dialect::Postgres {
-                                    BinOper::PgOperator(PgBinOper::ILike)
+                                    postgres_ilike()?
                                 } else {
                                     BinOper::Like
                                 },
@@ -890,7 +918,7 @@ pub(crate) fn expression(
                             } else if *function == Function::ILike {
                                 // A LIKE pattern is passed through without escaping wildcards.
                                 if dialect == Dialect::Postgres {
-                                    Ok(haystack.binary(PgBinOper::ILike, Expr::val(text)))
+                                    Ok(haystack.binary(postgres_ilike()?, Expr::val(text)))
                                 } else {
                                     let lower =
                                         |expr: Expr| Func::cust(Alias::new("LOWER")).arg(expr);
@@ -930,10 +958,7 @@ pub(crate) fn expression(
                     Value::String(Some(pattern.clone_cast::<String>()))
                 };
                 match dialect {
-                    Dialect::Postgres => {
-                        Ok(haystack
-                            .binary(BinOper::PgOperator(PgBinOper::Regex), Expr::val(pattern)))
-                    }
+                    Dialect::Postgres => Ok(haystack.binary(postgres_regex()?, Expr::val(pattern))),
                     Dialect::MySql => Ok(Func::cust(Alias::new("REGEXP_LIKE"))
                         .arg(haystack)
                         .arg(Expr::val(pattern))
@@ -1755,6 +1780,12 @@ pub(crate) fn sql_value(
             Some(ColumnType::BigUnsigned) => Ok(Value::BigUnsigned(None)),
             Some(ColumnType::Float) => Ok(Value::Float(None)),
             Some(ColumnType::Double) => Ok(Value::Double(None)),
+            #[cfg(feature = "db-decimal")]
+            Some(ColumnType::Decimal(_)) => Ok(Value::Decimal(None)),
+            #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+            Some(ColumnType::Decimal(_)) => Ok(Value::BigDecimal(None)),
+            #[cfg(feature = "db-uuid")]
+            Some(ColumnType::Uuid) => Ok(Value::Uuid(None)),
             Some(ColumnType::Date) => Ok(Value::ChronoDate(None)),
             Some(ColumnType::DateTime | ColumnType::Timestamp) => Ok(Value::ChronoDateTime(None)),
             Some(ColumnType::TimestampWithTimeZone) => Ok(Value::ChronoDateTimeWithTimeZone(None)),
@@ -1789,6 +1820,18 @@ pub(crate) fn sql_value(
         }
         Some(ColumnType::Double) => {
             Value::Double(Some(value.as_float().map_err(|_| "expected a float")?))
+        }
+        #[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+        Some(ColumnType::Decimal(_)) => decimal_value(value)?,
+        #[cfg(feature = "db-uuid")]
+        Some(ColumnType::Uuid) => {
+            if !value.is_string() {
+                return Err("expected a UUID string".into());
+            }
+            Value::Uuid(Some(
+                uuid::Uuid::parse_str(&value.clone_cast::<String>())
+                    .map_err(|_| "invalid UUID".to_owned())?,
+            ))
         }
         Some(ColumnType::Date) => {
             if !value.is_string() {
@@ -1871,6 +1914,65 @@ pub(crate) fn sql_value(
             ))
         }
     })
+}
+
+/// Convert a Rhai decimal (or an integer or float) to a database decimal value.
+#[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+fn decimal_value(value: &Dynamic) -> Result<Value, String> {
+    let decimal = if let Some(decimal) = value.clone().try_cast::<rust_decimal::Decimal>() {
+        decimal
+    } else if let Ok(number) = value.as_int() {
+        rust_decimal::Decimal::from(number)
+    } else if let Ok(number) = value.as_float() {
+        rust_decimal::Decimal::try_from(number).map_err(|_| "float out of decimal range")?
+    } else {
+        return Err("expected a decimal".into());
+    };
+    #[cfg(feature = "db-decimal")]
+    {
+        Ok(Value::Decimal(Some(decimal)))
+    }
+    #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+    {
+        Ok(Value::BigDecimal(Some(Box::new(big_decimal(decimal)))))
+    }
+}
+
+/// Convert a Rhai decimal to a `BigDecimal` without losing precision.
+#[cfg(feature = "db-big-decimal")]
+pub(crate) fn big_decimal(decimal: rust_decimal::Decimal) -> bigdecimal::BigDecimal {
+    decimal
+        .to_string()
+        .parse()
+        .expect("a decimal's text is a valid BigDecimal")
+}
+
+/// Convert a `BigDecimal` to a Rhai decimal, rejecting values it cannot hold exactly.
+#[cfg(feature = "db-big-decimal")]
+pub(crate) fn rhai_decimal(
+    value: &bigdecimal::BigDecimal,
+) -> Result<rust_decimal::Decimal, String> {
+    rust_decimal::Decimal::from_str_exact(&value.normalized().to_plain_string())
+        .map_err(|_| "decimal out of Rhai range".to_owned())
+}
+
+/// Whether a column type can be exchanged with scripts by the adapters.
+pub(crate) fn is_supported_result(column: &ColumnType) -> bool {
+    match column {
+        ColumnType::Decimal(_) => cfg!(any(feature = "db-decimal", feature = "db-big-decimal")),
+        ColumnType::Uuid => cfg!(feature = "db-uuid"),
+        ty => matches!(
+            common_type(ty),
+            FieldType::Boolean
+                | FieldType::Integer
+                | FieldType::Float
+                | FieldType::String
+                | FieldType::Date
+                | FieldType::DateTime
+                | FieldType::DateTimeWithOffset
+                | FieldType::Json
+        ),
+    }
 }
 
 /// The element type of a supported array column.
@@ -1975,6 +2077,17 @@ pub(crate) fn value_to_dynamic(value: Value, name: &str) -> Result<Dynamic, Stri
             .map(|datetime| Dynamic::from(datetime.to_rfc3339()))
             .unwrap_or(Dynamic::UNIT),
         Value::Char(value) => value.map(Dynamic::from).unwrap_or(Dynamic::UNIT),
+        #[cfg(feature = "db-uuid")]
+        Value::Uuid(value) => value
+            .map(|uuid| Dynamic::from(uuid.to_string()))
+            .unwrap_or(Dynamic::UNIT),
+        #[cfg(feature = "db-decimal")]
+        Value::Decimal(value) => value.map(Dynamic::from).unwrap_or(Dynamic::UNIT),
+        #[cfg(feature = "db-big-decimal")]
+        Value::BigDecimal(value) => match value {
+            Some(value) => Dynamic::from(rhai_decimal(&value)?),
+            None => Dynamic::UNIT,
+        },
         Value::Json(value) => value
             .map(|json| Dynamic::from(json.to_string()))
             .unwrap_or(Dynamic::UNIT),
@@ -1987,4 +2100,42 @@ pub(crate) fn value_to_dynamic(value: Value, name: &str) -> Result<Dynamic, Stri
         Value::Array(_, None) => Dynamic::UNIT,
         _ => return Err(format!("unsupported value in field `{name}`")),
     })
+}
+
+#[cfg(all(test, feature = "db-big-decimal"))]
+mod decimal_tests {
+    use super::*;
+
+    #[test]
+    fn big_decimal_conversion_is_exact() {
+        let value = "1.00000000000000000000000000000000000"
+            .parse::<bigdecimal::BigDecimal>()
+            .unwrap();
+        assert_eq!(rhai_decimal(&value).unwrap(), rust_decimal::Decimal::ONE);
+
+        for value in [
+            "0.00000000000000000000000000001",
+            "999999999999999999999999999999",
+        ] {
+            assert!(rhai_decimal(&value.parse().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn big_decimal_parameters_use_big_decimal_values() {
+        let decimal = Dynamic::from(rust_decimal::Decimal::new(125, 1));
+        assert!(matches!(
+            sql_value(&decimal, Some(&ColumnType::Decimal(None)), chrono_tz::UTC).unwrap(),
+            Value::BigDecimal(Some(value)) if *value == "12.5".parse::<bigdecimal::BigDecimal>().unwrap()
+        ));
+        assert!(matches!(
+            sql_value(
+                &Dynamic::UNIT,
+                Some(&ColumnType::Decimal(None)),
+                chrono_tz::UTC
+            )
+            .unwrap(),
+            Value::BigDecimal(None)
+        ));
+    }
 }

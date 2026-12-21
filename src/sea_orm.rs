@@ -580,17 +580,7 @@ fn validate_result_types<E: EntityTrait>(dialect: Dialect) -> Result<(), String>
         let ty = column.def().get_column_type().clone();
         let supported = match common_type(&ty) {
             FieldType::Array => dialect == Dialect::Postgres && sql::is_supported_array(&ty),
-            common => matches!(
-                common,
-                FieldType::Boolean
-                    | FieldType::Integer
-                    | FieldType::Float
-                    | FieldType::String
-                    | FieldType::Date
-                    | FieldType::DateTime
-                    | FieldType::DateTimeWithOffset
-                    | FieldType::Json
-            ),
+            _ => sql::is_supported_result(&ty),
         };
         if !supported {
             return Err(format!(

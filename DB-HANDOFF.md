@@ -951,6 +951,41 @@ line editor (key-based completion, history), wiring into the `rhai-console` host
 - Tests: `tests/array_json.rs`, `tests/sqlx_array_json.rs`,
   `tests/diesel_array_json.rs` (PostgreSQL and MySQL cases are `#[ignore]`).
 
+## UUID and decimal fields
+
+- Feature `db-uuid`: `ColumnType::Uuid` is a string in Rhai (read: lower-case
+  hyphenated; write: parsed by `uuid`). PostgreSQL uses native `uuid`; SQLite and
+  MySQL use 16 bytes (as SQLx/SeaORM do), so Diesel binds bytes there.
+- Features `db-decimal` / `db-big-decimal` are mutually exclusive and select
+  `rust_decimal` / `BigDecimal` respectively for adapter values. Both enable
+  `rhai/decimal`; `ColumnType::Decimal` is always Rhai's `Decimal`. Writes accept
+  decimals, integers or floats. `BigDecimal` values are converted on read and
+  error if not representable exactly. Diesel uses `rust_decimal`'s Diesel
+  integration for `db-decimal` and `diesel/numeric` for `db-big-decimal`.
+  Due to Cargo feature unification, `db-diesel` enables `rust_decimal`'s Diesel
+  integrations for both decimal modes, though only the chosen type is used.
+  `Money` columns are unsupported.
+- Diesel's native decimal path checks PostgreSQL values against their original
+  numeric representation and parses MySQL values exactly, rejecting precision
+  loss rather than accepting the upstream `rust_decimal` decoders' rounding.
+- SQLite has no decimal type: parameters bind as text (numeric affinity) and
+  reads use `f64`, so columns must be declared `REAL` (SeaORM/SQLx reject an
+  integer-stored value).
+- Tests: `tests/decimal_uuid.rs` was run with each adapter and decimal mode
+  against SQLite, PostgreSQL 16 and MySQL 8.4. All passed except SeaORM's
+  SQLite `db-big-decimal` case: inserting `0.10` fails during readback because
+  SeaORM converts SQLite's `f64` to a `BigDecimal` representing its exact binary
+  value, which cannot be represented exactly by Rhai's `Decimal`. SQLite
+  floating-point precision must be handled separately from exact PostgreSQL and
+  MySQL `BigDecimal` conversion. PostgreSQL/MySQL cases are `#[ignore]`.
+- PostgreSQL-specific SeaQuery operators are gated by `db-postgres`; validate
+  SQLite-only adapter library builds separately because test dependencies can
+  mask missing feature gates through Cargo feature unification.
+- Known exactness discrepancy: MySQL's native `rust_decimal` decoders in SQLx
+  and SeaORM can round values with excessive fractional precision. This violates
+  the intended rejection semantics; `db-big-decimal` rejects such values.
+  Resolve the discrepancy rather than treating rounding as agreed behavior.
+
 ## Deferred and open
 
 - Deferred: upsert, bulk insert, savepoints, and named connections.

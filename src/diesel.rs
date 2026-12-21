@@ -27,8 +27,10 @@ use diesel::pg::{Pg, PgConnection};
 use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel::r2d2::{ConnectionManager, Pool, PooledConnection};
 use diesel::row::Row;
+#[cfg(feature = "db-postgres")]
+use diesel::sql_types::Array;
 use diesel::sql_types::{
-    Array, BigInt, Bool, Date, Double, Float, Integer, Nullable, SmallInt, Text, Timestamp, Untyped,
+    BigInt, Bool, Date, Double, Float, Integer, Nullable, SmallInt, Text, Timestamp, Untyped,
 };
 #[cfg(feature = "db-sqlite")]
 use diesel::sqlite::{Sqlite, SqliteConnection};
@@ -123,6 +125,15 @@ enum Bind {
     Text(Option<String>),
     Date(Option<NaiveDate>),
     Timestamp(Option<NaiveDateTime>),
+    #[cfg(feature = "db-uuid")]
+    Bytes(Option<Vec<u8>>),
+    #[cfg(all(feature = "db-uuid", feature = "db-postgres"))]
+    Uuid(Option<uuid::Uuid>),
+    #[cfg(all(
+        any(feature = "db-decimal", feature = "db-big-decimal"),
+        any(feature = "db-postgres", feature = "db-mysql")
+    ))]
+    Numeric(Option<NativeDecimal>),
     #[cfg(feature = "db-postgres")]
     Timestamptz(Option<DateTime<Utc>>),
     #[cfg(feature = "db-postgres")]
@@ -130,6 +141,18 @@ enum Bind {
     #[cfg(feature = "db-postgres")]
     Array(PgArray),
 }
+
+#[cfg(all(
+    feature = "db-decimal",
+    any(feature = "db-postgres", feature = "db-mysql")
+))]
+type NativeDecimal = rust_decimal::Decimal;
+#[cfg(all(
+    feature = "db-big-decimal",
+    not(feature = "db-decimal"),
+    any(feature = "db-postgres", feature = "db-mysql")
+))]
+type NativeDecimal = bigdecimal::BigDecimal;
 
 /// A PostgreSQL array parameter.
 #[cfg(feature = "db-postgres")]
@@ -205,6 +228,30 @@ impl Bind {
                 }
                 #[cfg(feature = "db-postgres")]
                 Dialect::Postgres => Self::Timestamptz(v.map(|v| v.with_timezone(&Utc))),
+                _ => return Err("unsupported parameter type".into()),
+            },
+            // SQLite and MySQL store UUIDs as 16 raw bytes, like SQLx and SeaORM.
+            #[cfg(feature = "db-uuid")]
+            Value::Uuid(v) => match dialect {
+                #[cfg(feature = "db-postgres")]
+                Dialect::Postgres => Self::Uuid(v),
+                _ => Self::Bytes(v.map(|uuid| uuid.as_bytes().to_vec())),
+            },
+            #[cfg(feature = "db-decimal")]
+            Value::Decimal(v) => match dialect {
+                // SQLite has no exact decimal type; numeric affinity applies.
+                Dialect::Sqlite => Self::Text(v.map(|decimal| decimal.to_string())),
+                #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
+                _ => Self::Numeric(v),
+                #[cfg(not(any(feature = "db-postgres", feature = "db-mysql")))]
+                _ => return Err("unsupported parameter type".into()),
+            },
+            #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+            Value::BigDecimal(v) => match dialect {
+                Dialect::Sqlite => Self::Text(v.map(|decimal| decimal.to_string())),
+                #[cfg(any(feature = "db-postgres", feature = "db-mysql"))]
+                _ => Self::Numeric(v.map(|decimal| *decimal)),
+                #[cfg(not(any(feature = "db-postgres", feature = "db-mysql")))]
                 _ => return Err("unsupported parameter type".into()),
             },
             Value::Json(v) => match dialect {
@@ -297,6 +344,8 @@ macro_rules! push_bind {
             Bind::Text(v) => $out.push_bind_param::<Nullable<Text>, _>(v),
             Bind::Date(v) => $out.push_bind_param::<Nullable<Date>, _>(v),
             Bind::Timestamp(v) => $out.push_bind_param::<Nullable<Timestamp>, _>(v),
+            #[cfg(feature = "db-uuid")]
+            Bind::Bytes(v) => $out.push_bind_param::<Nullable<diesel::sql_types::Binary>, _>(v),
             $($extra)*
         }
     };
@@ -310,6 +359,17 @@ impl QueryFragment<Sqlite> for DynQuery {
             out.push_sql(part);
             if let Some(bind) = self.binds.get(index) {
                 push_bind!(out, bind, {
+                    #[cfg(all(feature = "db-uuid", feature = "db-postgres"))]
+                    Bind::Uuid(_) => Err(diesel::result::Error::QueryBuilderError(
+                        "UUIDs are bound as bytes on SQLite".into(),
+                    )),
+                    #[cfg(all(
+                        any(feature = "db-decimal", feature = "db-big-decimal"),
+                        any(feature = "db-postgres", feature = "db-mysql")
+                    ))]
+                    Bind::Numeric(_) => Err(diesel::result::Error::QueryBuilderError(
+                        "decimals are bound as text on SQLite".into(),
+                    )),
                     #[cfg(feature = "db-postgres")]
                     Bind::Timestamptz(_) => Err(diesel::result::Error::QueryBuilderError(
                         "offset timestamps are bound as text on SQLite".into(),
@@ -333,6 +393,14 @@ impl QueryFragment<Pg> for DynQuery {
             out.push_sql(part);
             if let Some(bind) = self.binds.get(index) {
                 push_bind!(out, bind, {
+                    #[cfg(feature = "db-uuid")]
+                    Bind::Uuid(v) => {
+                        out.push_bind_param::<Nullable<diesel::sql_types::Uuid>, _>(v)
+                    }
+                    #[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+                    Bind::Numeric(v) => {
+                        out.push_bind_param::<Nullable<diesel::sql_types::Numeric>, _>(v)
+                    }
                     Bind::Timestamptz(v) => {
                         out.push_bind_param::<Nullable<diesel::sql_types::Timestamptz>, _>(v)
                     }
@@ -363,6 +431,14 @@ impl QueryFragment<Mysql> for DynQuery {
             out.push_sql(part);
             if let Some(bind) = self.binds.get(index) {
                 push_bind!(out, bind, {
+                    #[cfg(all(feature = "db-uuid", feature = "db-postgres"))]
+                    Bind::Uuid(_) => Err(diesel::result::Error::QueryBuilderError(
+                        "UUIDs are bound as bytes on MySQL".into(),
+                    )),
+                    #[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+                    Bind::Numeric(v) => {
+                        out.push_bind_param::<Nullable<diesel::sql_types::Numeric>, _>(v)
+                    }
                     #[cfg(feature = "db-postgres")]
                     Bind::Timestamptz(_) => Err(diesel::result::Error::QueryBuilderError(
                         "offset timestamps are unsupported on MySQL".into(),
@@ -390,6 +466,85 @@ where
 {
     row.get_value::<ST, T, _>(name)
         .map_err(|error| format!("cannot read field `{name}`: {error}"))
+}
+
+#[cfg(all(
+    feature = "db-big-decimal",
+    not(feature = "db-decimal"),
+    any(feature = "db-postgres", feature = "db-mysql")
+))]
+fn decimal_value(value: Option<NativeDecimal>) -> Value {
+    Value::BigDecimal(value.map(Box::new))
+}
+
+#[cfg(all(feature = "db-postgres", feature = "db-decimal"))]
+fn exact_pg_decimal(
+    numeric: diesel::pg::data_types::PgNumeric,
+) -> Result<rust_decimal::Decimal, String> {
+    use diesel::pg::data_types::PgNumeric;
+
+    fn canonical(numeric: &PgNumeric) -> Option<(bool, i32, &[i16])> {
+        let (negative, weight, digits) = match numeric {
+            PgNumeric::Positive { weight, digits, .. } => (false, *weight, digits.as_slice()),
+            PgNumeric::Negative { weight, digits, .. } => (true, *weight, digits.as_slice()),
+            PgNumeric::NaN => return None,
+        };
+        let first = digits.iter().position(|&digit| digit != 0);
+        let last = digits.iter().rposition(|&digit| digit != 0);
+        match (first, last) {
+            (Some(first), Some(last)) => Some((
+                negative,
+                i32::from(weight) - first as i32,
+                &digits[first..=last],
+            )),
+            _ => Some((false, 0, &[])),
+        }
+    }
+
+    let decimal = rust_decimal::Decimal::try_from(&numeric).map_err(|error| error.to_string())?;
+    if canonical(&numeric) != canonical(&PgNumeric::from(decimal)) {
+        return Err("decimal out of Rhai range".into());
+    }
+    Ok(decimal)
+}
+
+#[cfg(all(feature = "db-postgres", feature = "db-decimal"))]
+struct ExactPgDecimal(rust_decimal::Decimal);
+
+#[cfg(all(feature = "db-postgres", feature = "db-decimal"))]
+impl diesel::deserialize::FromSql<diesel::sql_types::Numeric, Pg> for ExactPgDecimal {
+    fn from_sql(value: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let numeric = diesel::pg::data_types::PgNumeric::from_sql(value)?;
+        Ok(Self(exact_pg_decimal(numeric)?))
+    }
+}
+
+#[cfg(all(feature = "db-mysql", feature = "db-decimal"))]
+struct ExactMysqlDecimal(rust_decimal::Decimal);
+
+#[cfg(all(feature = "db-mysql", feature = "db-decimal"))]
+impl diesel::deserialize::FromSql<diesel::sql_types::Numeric, Mysql> for ExactMysqlDecimal {
+    fn from_sql(value: diesel::mysql::MysqlValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text = std::str::from_utf8(value.as_bytes())?;
+        let text = if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            text
+        };
+        Ok(Self(rust_decimal::Decimal::from_str_exact(text)?))
+    }
+}
+
+#[cfg(all(feature = "db-uuid", any(feature = "db-sqlite", feature = "db-mysql")))]
+fn uuid_bytes(value: Option<Vec<u8>>, name: &str) -> Result<Value, String> {
+    Ok(Value::Uuid(
+        value
+            .map(|bytes| {
+                uuid::Uuid::from_slice(&bytes)
+                    .map_err(|error| format!("cannot read field `{name}`: {error}"))
+            })
+            .transpose()?,
+    ))
 }
 
 #[cfg(feature = "db-sqlite")]
@@ -431,6 +586,25 @@ fn sqlite_value<'a, R: Row<'a, Sqlite>>(
                 .transpose()?,
             )
         }
+        #[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+        ColumnType::Decimal(_) => {
+            let value = read::<Sqlite, _, Nullable<Double>, Option<f64>>(row, name)?
+                .map(|number| {
+                    rust_decimal::Decimal::try_from(number)
+                        .map_err(|error| format!("cannot read field `{name}`: {error}"))
+                })
+                .transpose()?;
+            #[cfg(feature = "db-decimal")]
+            let result = Value::Decimal(value);
+            #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+            let result = Value::BigDecimal(value.map(|n| Box::new(sql::big_decimal(n))));
+            result
+        }
+        #[cfg(feature = "db-uuid")]
+        ColumnType::Uuid => uuid_bytes(
+            read::<Sqlite, _, Nullable<diesel::sql_types::Binary>, _>(row, name)?,
+            name,
+        )?,
         ColumnType::Json | ColumnType::JsonBinary => {
             json_text(read::<Sqlite, _, Nullable<Text>, _>(row, name)?, name)?
         }
@@ -511,6 +685,21 @@ fn postgres_value<'a, R: Row<'a, Pg>>(
             )?
             .map(|datetime| datetime.fixed_offset()),
         ),
+        #[cfg(feature = "db-decimal")]
+        ColumnType::Decimal(_) => Value::Decimal(
+            read::<Pg, _, Nullable<diesel::sql_types::Numeric>, Option<ExactPgDecimal>>(row, name)?
+                .map(|value| value.0),
+        ),
+        #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+        ColumnType::Decimal(_) => {
+            decimal_value(read::<Pg, _, Nullable<diesel::sql_types::Numeric>, _>(
+                row, name,
+            )?)
+        }
+        #[cfg(feature = "db-uuid")]
+        ColumnType::Uuid => Value::Uuid(read::<Pg, _, Nullable<diesel::sql_types::Uuid>, _>(
+            row, name,
+        )?),
         ColumnType::Json | ColumnType::JsonBinary => Value::Json(
             read::<Pg, _, Nullable<diesel::sql_types::Jsonb>, Option<serde_json::Value>>(
                 row, name,
@@ -556,6 +745,24 @@ fn mysql_value<'a, R: Row<'a, Mysql>>(
         ColumnType::DateTime | ColumnType::Timestamp => {
             Value::ChronoDateTime(read::<Mysql, _, Nullable<Timestamp>, _>(row, name)?)
         }
+        #[cfg(feature = "db-decimal")]
+        ColumnType::Decimal(_) => Value::Decimal(
+            read::<Mysql, _, Nullable<diesel::sql_types::Numeric>, Option<ExactMysqlDecimal>>(
+                row, name,
+            )?
+            .map(|value| value.0),
+        ),
+        #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+        ColumnType::Decimal(_) => {
+            decimal_value(read::<Mysql, _, Nullable<diesel::sql_types::Numeric>, _>(
+                row, name,
+            )?)
+        }
+        #[cfg(feature = "db-uuid")]
+        ColumnType::Uuid => uuid_bytes(
+            read::<Mysql, _, Nullable<diesel::sql_types::Binary>, _>(row, name)?,
+            name,
+        )?,
         ColumnType::Json | ColumnType::JsonBinary => {
             json_text(read::<Mysql, _, Nullable<Text>, _>(row, name)?, name)?
         }
@@ -881,6 +1088,31 @@ impl Drop for DieselBackend {
                 eprintln!("database session rollback failed: {error}");
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "db-postgres", feature = "db-decimal"))]
+mod decimal_tests {
+    use super::*;
+    use diesel::pg::data_types::PgNumeric;
+
+    #[test]
+    fn postgres_decimal_conversion_rejects_lost_precision() {
+        let exactly_representable = PgNumeric::Positive {
+            weight: 0,
+            scale: 35,
+            digits: vec![1],
+        };
+        assert_eq!(
+            exact_pg_decimal(exactly_representable).unwrap(),
+            rust_decimal::Decimal::ONE
+        );
+        let too_precise = PgNumeric::Positive {
+            weight: -8,
+            scale: 29,
+            digits: vec![1000],
+        };
+        assert!(exact_pg_decimal(too_precise).is_err());
     }
 }
 

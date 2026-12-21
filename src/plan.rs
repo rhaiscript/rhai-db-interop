@@ -21,8 +21,7 @@ pub use sea_query::ColumnType;
 
 use super::sql::{self, Columns, Dialect};
 use super::{
-    AssignmentOp, Condition, Field, FieldInfo, FieldType, Model, Mutation, Operator, Read,
-    SortDirection,
+    AssignmentOp, Condition, Field, FieldInfo, Model, Mutation, Operator, Read, SortDirection,
 };
 
 #[derive(Clone, Debug)]
@@ -176,17 +175,7 @@ impl SqlTable {
                 ty @ ColumnType::Array(_) => {
                     dialect == Dialect::Postgres && sql::is_supported_array(ty)
                 }
-                ty => matches!(
-                    sql::common_type(ty),
-                    FieldType::Boolean
-                        | FieldType::Integer
-                        | FieldType::Float
-                        | FieldType::String
-                        | FieldType::Date
-                        | FieldType::DateTime
-                        | FieldType::DateTimeWithOffset
-                        | FieldType::Json
-                ),
+                ty => sql::is_supported_result(ty),
             };
             if !supported {
                 return Err(format!(

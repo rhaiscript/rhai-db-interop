@@ -65,6 +65,11 @@ let name: String = engine.eval("@users[42].name")?;
 | *(no features)* | Syntax, `Backend` trait, `register*`, `guard_mutations`: implement `Backend` yourself |
 | `db-sea-orm` / `db-sqlx` / `db-diesel` | ORM adapters |
 | `db-sqlite` / `db-postgres` / `db-mysql` | Drivers (at least one per adapter) |
+| `db-uuid` | UUID columns, exchanged with scripts as strings |
+| `db-decimal` | Decimal columns using `rust_decimal` in the adapter and Rhai |
+| `db-big-decimal` | Decimal columns using `BigDecimal` in the adapter, converted to Rhai's `Decimal` |
+
+`db-decimal` and `db-big-decimal` are mutually exclusive. Both enable Rhai's `decimal` feature.
 
 ## Development
 

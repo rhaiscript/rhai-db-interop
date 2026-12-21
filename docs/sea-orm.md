@@ -67,6 +67,10 @@ db::register(&mut engine, Arc::new(backend))?;
 - Models with unsupported result field types reject inserts before writing.
 - JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
 - PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
+- UUID columns (feature `db-uuid`) are read as lower-case hyphenated strings and written from any string `uuid` accepts. SQLite and MySQL store them as 16 bytes (`BLOB`/`BINARY(16)`).
+- Decimal columns (feature `db-decimal` or `db-big-decimal`) are Rhai `Decimal` values; writes also accept integers and floats. `BigDecimal` values that cannot be represented exactly are read errors. SQLite has no exact decimal type: declare the column `REAL`, as it is read as a float.
+- Entity fields of type `Decimal` need `db-decimal`; fields of type `BigDecimal` need `db-big-decimal` and are converted to `Decimal` on read. The two features are mutually exclusive.
+- **Known limitation:** MySQL's `db-decimal` decoder can round values with excessive fractional precision instead of rejecting them; use `db-big-decimal` to reject unrepresentable values.
 
 Variants: `db::register_with_limit` (row cap), `db::register_read_only`.
 

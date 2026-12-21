@@ -77,6 +77,10 @@ Same API as the [SeaORM guide](sea-orm.md#5-sessions-and-transactions): `backend
 
 - JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
 - PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
+- UUID columns (feature `db-uuid`) are read as lower-case hyphenated strings and written from any string `uuid` accepts. SQLite and MySQL store them as 16 bytes (`BLOB`/`BINARY(16)`).
+- Decimal columns (feature `db-decimal` or `db-big-decimal`) are Rhai `Decimal` values; writes also accept integers and floats. Values that cannot be represented exactly are read errors on PostgreSQL and MySQL. SQLite has no exact decimal type: declare the column `REAL`, as it is read as a float.
+- Choose either `db-decimal` for Diesel `rust_decimal` values or `db-big-decimal` for Diesel `BigDecimal` values; the features are mutually exclusive. `BigDecimal` is converted to Rhai `Decimal` exactly or rejected.
+- `db-diesel` enables `rust_decimal`'s Diesel integrations whenever either decimal feature is selected; only the chosen representation is used by this adapter.
 - Diesel pools have no explicit close; dropping releases connections.
 - The `with` relation clause is not supported; reads using it fail with an explicit error.
 - Syntax: [tutorial](syntax-tutorial.md). Semantics: [reference](reference.md).
