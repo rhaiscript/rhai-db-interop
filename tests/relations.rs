@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rhai_db_interop::rhai::{Array, Engine, Map};
 use rhai_db_interop::{self as db, sea_orm::SeaOrmBackend};
-use sea_orm::{ConnectionTrait, Database};
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
 mod author {
     use sea_orm::entity::prelude::*;
@@ -63,33 +63,210 @@ mod post {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-fn engine(cap: usize) -> Engine {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let connection = runtime
-        .block_on(Database::connect("sqlite::memory:"))
-        .unwrap();
-    runtime
-        .block_on(connection.execute_unprepared(
-            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-             CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT NOT NULL);
-             INSERT INTO authors VALUES (1, 'Ann'), (2, 'Bea'), (3, 'Cal');
-             INSERT INTO posts VALUES (10, 1, 'a1'), (11, 1, 'a2'), (12, 2, 'b1'), (13, NULL, 'orphan');",
-        ))
-        .unwrap();
+mod shipment {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "shipments")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub a: i32,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub b: i32,
+        pub label: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {
+        #[sea_orm(has_many = "super::parcel::Entity")]
+        Parcel,
+    }
+
+    impl Related<super::parcel::Entity> for Entity {
+        fn to() -> RelationDef {
+            Relation::Parcel.def()
+        }
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod parcel {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "parcels")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: i32,
+        pub shipment_a: i32,
+        pub shipment_b: i32,
+        pub note: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {
+        #[sea_orm(
+            belongs_to = "super::shipment::Entity",
+            from = "(Column::ShipmentA, Column::ShipmentB)",
+            to = "(super::shipment::Column::A, super::shipment::Column::B)"
+        )]
+        Shipment,
+    }
+
+    impl Related<super::shipment::Entity> for Entity {
+        fn to() -> RelationDef {
+            Relation::Shipment.def()
+        }
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+// Plain SQL accepted by SQLite, PostgreSQL and MySQL.
+const SCHEMA: &str = "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+     CREATE TABLE posts (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT NOT NULL);
+     CREATE TABLE shipments (a INTEGER NOT NULL, b INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (a, b));
+     CREATE TABLE parcels (id INTEGER PRIMARY KEY, shipment_a INTEGER NOT NULL, shipment_b INTEGER NOT NULL, note TEXT NOT NULL);
+     INSERT INTO authors VALUES (1, 'Ann'), (2, 'Bea'), (3, 'Cal');
+     INSERT INTO posts VALUES (10, 1, 'a1'), (11, 1, 'a2'), (12, 2, 'b1'), (13, NULL, 'orphan');
+     INSERT INTO shipments VALUES (1, 1, 'one'), (1, 2, 'two'), (2, 1, 'three');
+     INSERT INTO parcels VALUES (100, 1, 1, 'p1'), (101, 1, 1, 'p2'), (102, 2, 1, 'p3');";
+
+fn backend(connection: DatabaseConnection) -> SeaOrmBackend {
     let mut backend = SeaOrmBackend::new(connection).unwrap();
     backend.register::<author::Entity>("authors").unwrap();
     backend.register::<post::Entity>("posts").unwrap();
+    backend.register::<shipment::Entity>("shipments").unwrap();
+    backend.register::<parcel::Entity>("parcels").unwrap();
     backend
         .register_has_many::<author::Entity, post::Entity>("authors", "posts")
         .unwrap();
     backend
         .register_has_one::<post::Entity, author::Entity>("posts", "author")
         .unwrap();
-    // The runtime must outlive the pool's worker; leak it for the test process.
-    std::mem::forget(runtime);
+    backend
+        .register_has_many::<shipment::Entity, parcel::Entity>("shipments", "parcels")
+        .unwrap();
+    backend
+        .register_has_one::<parcel::Entity, shipment::Entity>("parcels", "shipment")
+        .unwrap();
+    backend
+}
+
+fn engine_for(backend: SeaOrmBackend, cap: usize) -> Engine {
     let mut engine = Engine::new();
     db::register_with_limit(&mut engine, Arc::new(backend), cap).unwrap();
     engine
+}
+
+fn engine(cap: usize) -> Engine {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let connection = runtime
+        .block_on(Database::connect("sqlite::memory:"))
+        .unwrap();
+    runtime
+        .block_on(connection.execute_unprepared(SCHEMA))
+        .unwrap();
+    // The runtime must outlive the pool's worker; leak it for the test process.
+    std::mem::forget(runtime);
+    engine_for(backend(connection), cap)
+}
+
+// Scenarios shared by every database, including a composite-key relation.
+fn check_relations(engine: &Engine) {
+    let counts: Vec<i64> = engine
+        .eval::<Array>("@authors::all order -id with posts")
+        .unwrap()
+        .iter()
+        .map(|author| {
+            author.clone_cast::<Map>()["posts"]
+                .clone_cast::<Array>()
+                .len() as i64
+        })
+        .collect();
+    assert_eq!(counts, [0, 1, 2]);
+    assert_eq!(
+        engine
+            .eval::<String>("(@posts[10] with author).author.name")
+            .unwrap(),
+        "Ann"
+    );
+    assert!(engine
+        .eval::<bool>("(@posts[13] with author).author == ()")
+        .unwrap());
+    assert_eq!(
+        engine
+            .eval::<i64>("(@shipments[1, 1] with parcels).parcels.len()")
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("(@shipments[1, 2] with parcels).parcels.len()")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        engine
+            .eval::<String>("(@parcels[102] with shipment).shipment.label")
+            .unwrap(),
+        "three"
+    );
+}
+
+#[test]
+fn sqlite_relations_including_composite_keys() {
+    check_relations(&engine(100));
+}
+
+#[test]
+#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
+fn postgres_relations_including_composite_keys() {
+    let url = std::env::var("RHAI_TEST_POSTGRES_URL")
+        .expect("set RHAI_TEST_POSTGRES_URL to a dedicated test database");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let schema = format!("rhai_db_relations_{}", std::process::id());
+    let admin = runtime.block_on(Database::connect(&url)).unwrap();
+    runtime
+        .block_on(admin.execute_unprepared(&format!("CREATE SCHEMA {schema}")))
+        .unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut options = ConnectOptions::new(url);
+        options.set_schema_search_path(&schema);
+        let connection = runtime.block_on(Database::connect(options)).unwrap();
+        runtime
+            .block_on(connection.execute_unprepared(SCHEMA))
+            .unwrap();
+        check_relations(&engine_for(backend(connection), 100));
+    }));
+    runtime
+        .block_on(admin.execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE")))
+        .unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+#[cfg(feature = "db-mysql")]
+#[ignore = "requires RHAI_TEST_MYSQL_URL pointing to a dedicated test database"]
+fn mysql_relations_including_composite_keys() {
+    let url = std::env::var("RHAI_TEST_MYSQL_URL")
+        .expect("set RHAI_TEST_MYSQL_URL to a dedicated test database");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let connection = runtime.block_on(Database::connect(url)).unwrap();
+    let drop = "DROP TABLE IF EXISTS parcels; DROP TABLE IF EXISTS shipments; DROP TABLE IF EXISTS posts; DROP TABLE IF EXISTS authors";
+    runtime
+        .block_on(connection.execute_unprepared(drop))
+        .unwrap();
+    runtime
+        .block_on(connection.execute_unprepared(SCHEMA))
+        .unwrap();
+    check_relations(&engine_for(backend(connection.clone()), 100));
+    runtime
+        .block_on(connection.execute_unprepared(drop))
+        .unwrap();
 }
 
 #[test]
