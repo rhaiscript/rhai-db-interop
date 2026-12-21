@@ -171,7 +171,7 @@ array yields false (`in`) or true (`!in`).
   name and proposed mutation; returning an error prevents it. No callback means writes are allowed.
 - Script expressions are evaluated before the callback; backend validation may happen afterwards.
 - The crate has no built-in confirmation prompt; the host implements it, including cancellation.
-  REPL integration has not been verified.
+  `db::console::confirm_mutations` wraps a backend with a host-supplied decision. See §8a.
 
 > [!CAUTION]
 > A guard does not stop other access to the database. Use database permissions for a real boundary.
@@ -185,6 +185,31 @@ let names = guarded.model_names()?;
 db::register(&mut engine, guarded)?;
 // before an exit that bypasses Drop:
 session.rollback_if_open()?;
+```
+
+## 8a. Console helpers and the REPL
+
+`db::console` has no console dependency; a host calls it with the backend registered on its engine.
+
+| Helper | Use |
+|---|---|
+| `ReadOnlyMode` + `read_only(backend, &mode)` | Runtime-toggled read-only mode (alternative to `register_read_only`) |
+| `confirm_mutations(backend, f)`, `describe_mutation`, `is_broad_mutation` | Host-supplied approval before each write; `is_broad_mutation` flags `::all` updates/deletes |
+| `complete_models`, `complete_fields` | Completion candidates by prefix |
+| `format_result`, `format_records` | Tables for arrays of maps, `Field \| Value` for a map, `NULL` for `()` |
+| `Repl` | A line-oriented loop over any `BufRead`/`Write` |
+
+`Repl::new(&engine, backend)` evaluates each line in one persistent scope, so variables and open
+transactions survive between lines. A failing line prints `error: ...` and the session continues; a
+line ending in `\` continues on the next. Writes print their affected-row count. Commands start
+with `:`: `:help`, `:models [prefix]`, `:fields <model> [prefix]`, `:quit`; `.read_only(mode)` adds
+`:readonly [on|off]` and `.command(name, help, handler)` adds your own. `.on_exit(|| session.rollback_if_open())`
+runs at `:quit` or end of input and reports `rolled back the open transaction`. Use it because process
+exit skips destructors. Line editing, history and key-based completion stay in the host, which can
+feed lines from any editor. `examples/repl.rs` is a complete SQLite console:
+
+```sh
+cargo run --example repl --features db-sea-orm,db-sqlite
 ```
 
 ## 9. Metadata and completion

@@ -6,10 +6,11 @@
 //! script semantics are identical in both. Policies wrap the backend and apply
 //! only to commands that go through the wrapped backend.
 
+use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use rhai::{Array, Dynamic, Map};
+use rhai::{Array, Dynamic, Engine, Map, Scope};
 
 use super::{guard_mutations, Backend, Mutation, Read};
 
@@ -229,4 +230,197 @@ fn table(headers: &[&str], rows: Vec<Vec<String>>) -> String {
     }
     out.truncate(out.trim_end().len());
     out
+}
+
+type Command<'a> = Box<dyn Fn(&[&str]) -> Result<String, String> + 'a>;
+type Cleanup<'a> = Box<dyn Fn() -> Result<bool, String> + 'a>;
+
+/// A line-oriented REPL over any reader and writer, so a terminal, a pipe and
+/// a test all behave the same.
+///
+/// Each line is evaluated against one persistent scope, so variables and open
+/// transactions survive between lines. A failed line prints `error: ...` and
+/// the session continues. A line ending in `\` continues on the next line.
+/// `:`-prefixed lines are commands (`:help` lists them). Configure the engine
+/// (registration, `print` handler) before building the REPL; line editing and
+/// history are left to the host, which can feed lines from any editor.
+pub struct Repl<'a> {
+    engine: &'a Engine,
+    backend: Arc<dyn Backend>,
+    read_only: Option<ReadOnlyMode>,
+    commands: Vec<(&'static str, &'static str, Command<'a>)>,
+    cleanup: Option<Cleanup<'a>>,
+    prompt: String,
+}
+
+impl<'a> Repl<'a> {
+    /// Create a REPL for `engine`; `backend` is the one registered on it and
+    /// is used only for `:models` and `:fields` completion.
+    pub fn new(engine: &'a Engine, backend: Arc<dyn Backend>) -> Self {
+        Self {
+            engine,
+            backend,
+            read_only: None,
+            commands: Vec::new(),
+            cleanup: None,
+            prompt: "db> ".to_owned(),
+        }
+    }
+
+    /// Enable `:readonly [on|off]` for a switch used by [`read_only`].
+    pub fn read_only(mut self, mode: ReadOnlyMode) -> Self {
+        self.read_only = Some(mode);
+        self
+    }
+
+    /// Add a command such as `:allow-broad`. `name` has no leading colon; the
+    /// handler receives the whitespace-separated arguments and returns text to print.
+    pub fn command(
+        mut self,
+        name: &'static str,
+        help: &'static str,
+        handler: impl Fn(&[&str]) -> Result<String, String> + 'a,
+    ) -> Self {
+        self.commands.push((name, help, Box::new(handler)));
+        self
+    }
+
+    /// Run when the session ends by `:quit` or end of input, returning whether
+    /// anything was undone. Pass `|| session.rollback_if_open()` so an open
+    /// transaction is rolled back; process exit does not run destructors.
+    pub fn on_exit(mut self, cleanup: impl Fn() -> Result<bool, String> + 'a) -> Self {
+        self.cleanup = Some(Box::new(cleanup));
+        self
+    }
+
+    /// Set the prompt written before each line (empty to suppress it).
+    pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = prompt.into();
+        self
+    }
+
+    /// Read lines until `:quit` or end of input, then run the exit cleanup.
+    pub fn run(&self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+        let result = self.run_lines(&mut input, &mut output);
+        if let Some(cleanup) = &self.cleanup {
+            match cleanup() {
+                Ok(true) => writeln!(output, "rolled back the open transaction")?,
+                Ok(false) => {}
+                Err(error) => writeln!(output, "rollback failed: {error}")?,
+            }
+        }
+        result
+    }
+
+    fn run_lines(&self, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
+        let mut scope = Scope::new();
+        let mut line = String::new();
+        loop {
+            let mut statement = String::new();
+            let mut prompt = self.prompt.as_str();
+            let continuation = if self.prompt.is_empty() { "" } else { "... " };
+            loop {
+                write!(output, "{prompt}")?;
+                output.flush()?;
+                line.clear();
+                if input.read_line(&mut line)? == 0 {
+                    if !self.prompt.is_empty() {
+                        writeln!(output)?;
+                    }
+                    return Ok(());
+                }
+                let text = line.trim_end_matches(['\n', '\r']);
+                if let Some(text) = text.strip_suffix('\\') {
+                    statement.push_str(text);
+                    statement.push('\n');
+                    prompt = continuation;
+                } else {
+                    statement.push_str(text);
+                    break;
+                }
+            }
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            if let Some(command) = statement.strip_prefix(':') {
+                if self.command_line(command, output)? {
+                    return Ok(());
+                }
+                continue;
+            }
+            match self
+                .engine
+                .eval_with_scope::<Dynamic>(&mut scope, statement)
+            {
+                Ok(value) if value.is_unit() => {}
+                Ok(value) => writeln!(output, "{}", format_result(&value))?,
+                Err(error) => writeln!(output, "error: {error}")?,
+            }
+        }
+    }
+
+    // Returns true when the session should end.
+    fn command_line(&self, command: &str, output: &mut impl Write) -> io::Result<bool> {
+        let parts: Vec<&str> = command.split_whitespace().collect();
+        let Some((&name, args)) = parts.split_first() else {
+            writeln!(output, "error: empty command; try :help")?;
+            return Ok(false);
+        };
+        let reply: Result<String, String> = match (name, args) {
+            ("quit" | "q" | "exit", _) => return Ok(true),
+            ("help" | "h", _) => Ok(self.help()),
+            ("models", [prefix]) => Ok(complete_models(self.backend.as_ref(), prefix).join("\n")),
+            ("models", []) => Ok(complete_models(self.backend.as_ref(), "").join("\n")),
+            ("fields", [model]) => Ok(complete_fields(self.backend.as_ref(), model, "").join("\n")),
+            ("fields", [model, prefix]) => {
+                Ok(complete_fields(self.backend.as_ref(), model, prefix).join("\n"))
+            }
+            ("readonly", args) if self.read_only.is_some() => {
+                let mode = self.read_only.as_ref().expect("checked above");
+                match args {
+                    [] => {}
+                    ["on"] => mode.set(true),
+                    ["off"] => mode.set(false),
+                    _ => return self.usage(output, ":readonly [on|off]"),
+                }
+                Ok(format!(
+                    "read-only is {}",
+                    if mode.is_enabled() { "on" } else { "off" }
+                ))
+            }
+            _ => match self.commands.iter().find(|(known, _, _)| *known == name) {
+                Some((_, _, handler)) => handler(args),
+                None => Err(format!("unknown command `:{name}`; try :help")),
+            },
+        };
+        match reply {
+            Ok(text) if text.is_empty() => {}
+            Ok(text) => writeln!(output, "{text}")?,
+            Err(error) => writeln!(output, "error: {error}")?,
+        }
+        Ok(false)
+    }
+
+    fn usage(&self, output: &mut impl Write, usage: &str) -> io::Result<bool> {
+        writeln!(output, "usage: {usage}")?;
+        Ok(false)
+    }
+
+    fn help(&self) -> String {
+        let mut lines = vec![
+            ":help               show this list".to_owned(),
+            ":models [prefix]    list model names".to_owned(),
+            ":fields <model> [prefix]  list a model's fields".to_owned(),
+        ];
+        if self.read_only.is_some() {
+            lines.push(":readonly [on|off]  show or set read-only mode".to_owned());
+        }
+        for (name, help, _) in &self.commands {
+            lines.push(format!(":{name:<18} {help}"));
+        }
+        lines.push(":quit               leave (rolls back an open transaction)".to_owned());
+        lines.push("Anything else is a Rhai statement; end a line with \\ to continue.".to_owned());
+        lines.join("\n")
+    }
 }

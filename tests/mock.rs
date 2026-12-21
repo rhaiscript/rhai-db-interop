@@ -1256,6 +1256,61 @@ fn engine_runs_database_syntax_in_scripts() {
 }
 
 #[test]
+fn repl_evaluates_lines_in_one_scope_and_handles_commands() {
+    #[derive(Default)]
+    struct Models(TestBackend);
+    impl Backend for Models {
+        fn model_names(&self) -> Result<Vec<String>, Box<EvalAltResult>> {
+            Ok(vec!["users".into(), "orders".into()])
+        }
+        fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>> {
+            self.0.model(name)
+        }
+        fn read(&self, m: &str, r: Read, n: usize) -> Result<ReadResult, Box<EvalAltResult>> {
+            self.0.read(m, r, n)
+        }
+        fn mutate(&self, m: &str, x: Mutation) -> Result<MutationResult, Box<EvalAltResult>> {
+            self.0.mutate(m, x)
+        }
+    }
+    let backend = Arc::new(Models::default());
+    let mut engine = Engine::new();
+    db::register(&mut engine, backend.clone()).unwrap();
+    let cleaned = Arc::new(Mutex::new(0));
+    let flag = cleaned.clone();
+    let mut output = Vec::new();
+    db::console::Repl::new(&engine, backend)
+        .prompt("")
+        .command("ping", "reply", |args| {
+            Ok(format!("pong {}", args.join(",")))
+        })
+        .on_exit(move || {
+            *flag.lock().unwrap() += 1;
+            Ok(false)
+        })
+        .run(
+            "let x = 40\n\nx + 2\n@users.alice.email\nlet y = 1 + \\\n2\ny\n\
+             nonsense(\n:models o\n:fields users ac\n:ping a b\n:bogus\n:readonly on\n\
+             :help\n:quit\n999\n"
+                .as_bytes(),
+            &mut output,
+        )
+        .unwrap();
+    let out = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[..3], ["42", "matched", "3"], "{out}");
+    assert!(lines[3].starts_with("error: Syntax error"), "{out}");
+    assert_eq!(lines[4..7], ["orders", "active", "account"], "{out}");
+    assert_eq!(lines[7], "pong a,b", "{out}");
+    assert!(lines[8].contains("unknown command `:bogus`"), "{out}");
+    assert!(lines[9].contains("unknown command `:readonly`"), "{out}");
+    assert!(out.contains(":ping") && out.contains(":quit"), "{out}");
+    // `:quit` ends the session before later lines, and cleanup still ran once.
+    assert!(!out.contains("999"), "{out}");
+    assert_eq!(*cleaned.lock().unwrap(), 1);
+}
+
+#[test]
 fn read_only_mode_toggles_and_confirmation_declines_before_backend() {
     let backend = Arc::new(TestBackend::default());
     let mode = db::console::ReadOnlyMode::new(true);
