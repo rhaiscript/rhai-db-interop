@@ -122,6 +122,18 @@ const FUNCTIONS: &[FunctionSpec] = &[
         max_args: 2,
     },
     FunctionSpec {
+        name: "ilike",
+        function: Function::ILike,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
+        name: "matches",
+        function: Function::Matches,
+        min_args: 2,
+        max_args: 2,
+    },
+    FunctionSpec {
         name: "round",
         function: Function::Round,
         min_args: 1,
@@ -299,7 +311,7 @@ fn requires_database(expression: &Expression<'_>, model: &Model) -> bool {
                             | Function::ParseDate
                             | Function::ParseDateTime
                     )
-                ) || call.name == "like" =>
+                ) || matches!(call.name.as_str(), "like" | "ilike" | "matches") =>
             {
                 required = true;
             }

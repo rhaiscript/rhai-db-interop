@@ -184,6 +184,16 @@ pub enum Function {
     /// Unlike [`Function::Contains`], wildcard characters in the pattern
     /// retain their backend-defined meaning.
     Like,
+    /// Match a string against a `LIKE` pattern, ignoring case.
+    ///
+    /// Uses `ILIKE` on PostgreSQL and `LOWER(..) LIKE LOWER(..)` elsewhere.
+    ILike,
+    /// Match a string against a regular expression.
+    ///
+    /// Uses `~` on PostgreSQL and `REGEXP_LIKE(.., 'c')` on MySQL. SQLite has no
+    /// built-in regular expressions and rejects it. The pattern syntax is the
+    /// database's own.
+    Matches,
     /// Round a number.
     Round,
     /// Round a number down.
@@ -563,7 +573,7 @@ pub const MAX_MEMBERSHIP_VALUES: usize = 500;
 ///
 /// Rhai supports one custom parser per starting keyword. Registering another
 /// custom syntax beginning with `@` replaces this parser. This also registers
-/// `like` as an engine-wide custom operator with the precedence of `in`.
+/// `like`, `ilike` and `matches` as engine-wide custom operators with the precedence of `in`.
 /// Registering it can replace an existing custom operator of the same name.
 pub fn register(engine: &mut Engine, backend: Arc<dyn Backend>) -> Result<(), ParseError> {
     register_with_limit(engine, backend, DEFAULT_ARRAY_LIMIT)
@@ -602,11 +612,14 @@ pub fn register_with_limit(
 ) -> Result<(), ParseError> {
     // Rhai parses filter expressions itself, so infix `like` must be available
     // to the engine before the custom syntax captures its expression.
-    engine
-        .register_custom_operator("like", 110)
-        .map_err(|error| {
-            rhai::LexError::ImproperSymbol("like".into(), error).into_err(rhai::Position::NONE)
-        })?;
+    for operator in ["like", "ilike", "matches"] {
+        engine
+            .register_custom_operator(operator, 110)
+            .map_err(|error| {
+                rhai::LexError::ImproperSymbol(operator.into(), error)
+                    .into_err(rhai::Position::NONE)
+            })?;
+    }
     let lookup_backend = Arc::clone(&backend);
     let find_all_backend = Arc::clone(&backend);
     let draft_backend = Arc::clone(&backend);

@@ -83,6 +83,8 @@ Filters accept field and variable names, primitive literals, arithmetic, compari
 |---|---|
 | `contains`, `starts_with`, `ends_with`, `x in field` | Follow the database's `LIKE` and collation. `%` and `_` in the search value are literal |
 | `field like "A%"` | Raw SQL pattern; wildcards keep their meaning |
+| `field matches "^a.c$"` | Regular expression, in the database's own syntax (`~` on PostgreSQL, case-sensitive `REGEXP_LIKE` on MySQL; use `(?i)` for case-insensitive). Rejected on SQLite, which has no built-in regex |
+| `field ilike "a%"` | Like `like`, but ignores case: `ILIKE` on PostgreSQL, `LOWER(field) LIKE LOWER(pattern)` elsewhere |
 
 Search values must be captured strings or `()`, not other fields.
 
@@ -194,8 +196,8 @@ session.rollback_if_open()?;
 
 ## 10. Engine registration
 
-Registering the syntax also registers `like` as an engine-wide custom operator with the precedence of
-`in`. It can replace an existing custom operator named `like` and reserves that name for the whole
+Registering the syntax also registers `like`, `ilike` and `matches` as engine-wide custom operators with the precedence of
+`in`. It can replace an existing custom operator of any of these names and reserves those names for the whole
 engine. No general non-DB implementation is installed.
 
 ## 11. Grammar

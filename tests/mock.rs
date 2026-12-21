@@ -1195,3 +1195,18 @@ fn completion_and_formatting() {
     );
     assert_eq!(db::console::format_records(&[]), "(no rows)");
 }
+
+#[test]
+fn ilike_is_a_case_insensitive_like_operator() {
+    let (engine, backend) = setup();
+    let _ = engine
+        .eval::<Dynamic>("@users where name ilike \"a%\"")
+        .unwrap();
+    let requests = backend.requests.lock().unwrap();
+    for (_, read) in requests.iter() {
+        assert!(matches!(read, Read::Filter(Condition::Function {
+            function: Function::ILike, arguments
+        }) if matches!(&arguments[..], [Condition::Field(name), Condition::Value(p)]
+            if name == "name" && p.clone_cast::<String>() == "a%")));
+    }
+}
