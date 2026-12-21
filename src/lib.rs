@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 use rhai::{Dynamic, Engine, EvalAltResult, Map, ParseError};
 
+#[cfg(all(feature = "db-decimal", feature = "db-big-decimal"))]
+compile_error!("enable only one of `db-decimal` or `db-big-decimal`");
+
 pub mod console;
 #[cfg(any(
     all(feature = "db-sea-orm", feature = "db-sqlx"),
@@ -820,6 +823,8 @@ pub fn register_with_limit(
                     FieldType::Boolean => "bool",
                     FieldType::Integer => "int",
                     FieldType::Float => "float",
+                    FieldType::Decimal => "decimal",
+                    FieldType::Uuid => "string (UUID)",
                     FieldType::String => "string",
                     FieldType::Date => "string (date)",
                     FieldType::DateTime => "string (date/time)",

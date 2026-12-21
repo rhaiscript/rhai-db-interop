@@ -176,6 +176,23 @@ fn sqlite_value(
             row.try_get::<Option<DateTime<FixedOffset>>, _>(name),
             name,
         )?),
+        #[cfg(any(feature = "db-decimal", feature = "db-big-decimal"))]
+        ColumnType::Decimal(_) => {
+            let number = decode(row.try_get::<Option<f64>, _>(name), name)?;
+            let number = number
+                .map(|number| {
+                    rust_decimal::Decimal::try_from(number)
+                        .map_err(|error| format!("cannot read field `{name}`: {error}"))
+                })
+                .transpose()?;
+            #[cfg(feature = "db-decimal")]
+            let result = Value::Decimal(number);
+            #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+            let result = Value::BigDecimal(number.map(|n| Box::new(sql::big_decimal(n))));
+            result
+        }
+        #[cfg(feature = "db-uuid")]
+        ColumnType::Uuid => Value::Uuid(decode(row.try_get::<Option<uuid::Uuid>, _>(name), name)?),
         ColumnType::Json | ColumnType::JsonBinary => Value::Json(
             decode(row.try_get::<Option<serde_json::Value>, _>(name), name)?.map(Box::new),
         ),
@@ -210,6 +227,17 @@ fn postgres_value(
             decode(row.try_get::<Option<PgDateTime<Utc>>, _>(name), name)?
                 .map(|datetime| datetime.fixed_offset()),
         ),
+        #[cfg(feature = "db-decimal")]
+        ColumnType::Decimal(_) => Value::Decimal(decode(
+            row.try_get::<Option<rust_decimal::Decimal>, _>(name),
+            name,
+        )?),
+        #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+        ColumnType::Decimal(_) => Value::BigDecimal(
+            decode(row.try_get::<Option<bigdecimal::BigDecimal>, _>(name), name)?.map(Box::new),
+        ),
+        #[cfg(feature = "db-uuid")]
+        ColumnType::Uuid => Value::Uuid(decode(row.try_get::<Option<uuid::Uuid>, _>(name), name)?),
         ColumnType::Json | ColumnType::JsonBinary => Value::Json(
             decode(row.try_get::<Option<serde_json::Value>, _>(name), name)?.map(Box::new),
         ),
@@ -276,6 +304,17 @@ fn mysql_value(row: &sqlx::mysql::MySqlRow, name: &str, ty: &ColumnType) -> Resu
         ColumnType::DateTime | ColumnType::Timestamp => {
             Value::ChronoDateTime(decode(row.try_get::<Option<NaiveDateTime>, _>(name), name)?)
         }
+        #[cfg(feature = "db-decimal")]
+        ColumnType::Decimal(_) => Value::Decimal(decode(
+            row.try_get::<Option<rust_decimal::Decimal>, _>(name),
+            name,
+        )?),
+        #[cfg(all(feature = "db-big-decimal", not(feature = "db-decimal")))]
+        ColumnType::Decimal(_) => Value::BigDecimal(
+            decode(row.try_get::<Option<bigdecimal::BigDecimal>, _>(name), name)?.map(Box::new),
+        ),
+        #[cfg(feature = "db-uuid")]
+        ColumnType::Uuid => Value::Uuid(decode(row.try_get::<Option<uuid::Uuid>, _>(name), name)?),
         ColumnType::Json | ColumnType::JsonBinary => Value::Json(
             decode(row.try_get::<Option<serde_json::Value>, _>(name), name)?.map(Box::new),
         ),

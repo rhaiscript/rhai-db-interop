@@ -2,6 +2,13 @@
 mod array_json;
 #[cfg(feature = "db-sea-orm")]
 mod cross_backend;
+#[cfg(all(
+    feature = "db-sqlite",
+    feature = "db-uuid",
+    any(feature = "db-decimal", feature = "db-big-decimal"),
+    any(feature = "db-sea-orm", feature = "db-sqlx", feature = "db-diesel")
+))]
+mod decimal_uuid;
 #[cfg(all(feature = "db-diesel", feature = "db-sqlite"))]
 mod diesel;
 #[cfg(all(feature = "db-diesel", feature = "db-sqlite", feature = "db-postgres"))]

@@ -97,6 +97,7 @@ array yields false (`in`) or true (`!in`).
 
 ### Numeric behaviour
 
+- With either `db-decimal` or `db-big-decimal` (not both), `Decimal` fields are arithmetic fields and compare against Rhai decimals, integers and floats.
 - Arithmetic on columns uses the database's native numeric, division-by-zero and NULL rules (SQLite
   returns NULL for division by zero).
 - `round`, `floor`, `ceil`/`ceiling`, `abs`, `sign` lower to SQL. SQLite's `floor`/`ceil` need

@@ -237,6 +237,9 @@ Prints fields, types, key order and known nullability/defaults via `print`, and 
 | Not supported | Notes |
 |---|---|
 | Array fields on SQLite and MySQL | PostgreSQL only; other backends have no array type. Store a JSON string instead |
+| UUID and decimal fields without `db-uuid` / `db-decimal` (or `db-big-decimal`) | Rejected before any request. With the features they are strings (UUID) and Rhai `Decimal`s |
+| Both decimal features at once | Choose one of `db-decimal` or `db-big-decimal` |
+| `money` columns | Use a `decimal`/`numeric` column |
 | Filtering inside JSON documents | JSON fields are read and written as text; parse in Rhai with `parse_json` |
 | Calculated columns, column aliases | Compute in Rhai after the read |
 | `GROUP BY`, aggregates (`sum`, `avg`, ...) | Only `count` and `exists` |
