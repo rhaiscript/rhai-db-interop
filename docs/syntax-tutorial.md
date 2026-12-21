@@ -125,6 +125,21 @@ Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601 (offset-free mean
 - Use `+`/`-` or `asc`/`desc` per field, not both.
 - The key breaks ties.
 
+### Relations (`with`) — SeaORM only
+
+```js
+@authors::all with posts                 // each author gets a `posts` array
+@authors where id > 1 order id with posts first
+@posts[10] with author                   // has-one / belongs-to: a map, or () if none
+@posts where active order id with author, tags limit 5
+```
+
+`with` comes after `order` and before `offset` and the shape. It works with keyed lookups, filtered
+reads and `first`/`last`/`limit`/`tail`; it is rejected with `count`/`exists`. Relations are
+registered by the host (see the [SeaORM guide](sea-orm.md#3-register-models)). Each has-many
+relation may return at most the row cap (default 100) per parent, otherwise the read fails.
+SQLx and Diesel reject `with`.
+
 ## 6. Drafts and inserts
 
 ```js
@@ -206,7 +221,7 @@ Prints fields, types, key order and known nullability/defaults via `print`, and 
 | Filtering inside JSON documents | JSON fields are read and written as text; parse in Rhai with `parse_json` |
 | Calculated columns, column aliases | Compute in Rhai after the read |
 | `GROUP BY`, aggregates (`sum`, `avg`, ...) | Only `count` and `exists` |
-| Joins, relations (`with`), lazy relations | Planned |
+| Joins, lazy relations | Planned. `with` relations: SeaORM only, see section 5 |
 | `HAVING`, window functions, CTEs (`WITH`) | Not available |
 | `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT` | Dedupe or combine in Rhai. A `distinct field` shape returning an array of values is a possible future addition |
 | Subqueries (`IN (SELECT ...)`, scalar subqueries) | Run one read, pass the result as a variable |

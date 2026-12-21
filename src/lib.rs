@@ -302,6 +302,18 @@ pub enum Read {
     Selection(Selection),
     /// The number of records matching a filter.
     Count(Condition),
+    /// A keyed, filtered or selection read whose records also carry the named
+    /// relations. A has-many relation is an array of maps under the relation
+    /// name; a has-one or belongs-to relation is a map or `()`. Backends
+    /// without relation support must reject this variant.
+    With {
+        /// The read that selects the parent records.
+        read: Box<Read>,
+        /// Relation names, unique and in the requested order.
+        relations: Vec<String>,
+        /// The most related records one relation may return per parent.
+        max_related: usize,
+    },
 }
 
 /// A sort direction.
@@ -697,7 +709,17 @@ pub fn register_with_limit(
                     })
                     .collect::<Result<Vec<_>, _>>()?
             };
-            match lookup_backend.read(model, Read::Key(key), 1)? {
+            let relations = relation_names(&captures)?;
+            let read = if relations.is_empty() {
+                Read::Key(key)
+            } else {
+                Read::With {
+                    read: Box::new(Read::Key(key)),
+                    relations,
+                    max_related: array_limit,
+                }
+            };
+            match lookup_backend.read(model, read, 1)? {
                 ReadResult::Record(record) => Ok(record.into()),
                 ReadResult::Records(_) => Err("backend returned an array for a keyed read".into()),
                 ReadResult::Count(_) => Err("backend returned a count for a keyed read".into()),
@@ -877,6 +899,27 @@ enum DeleteTarget {
     Filter,
 }
 
+fn relation_names(
+    captures: &syntax::SyntaxCaptures<'_>,
+) -> Result<Vec<String>, Box<EvalAltResult>> {
+    let mut names: Vec<String> = Vec::new();
+    for capture in captures
+        .captures
+        .iter()
+        .filter(|capture| capture.name == "relation")
+    {
+        let syntax::SyntaxCaptureValue::Expression(expr) = &capture.value else {
+            return Err("invalid relation".into());
+        };
+        let name = expr.get_string_value().ok_or("invalid relation name")?;
+        if names.iter().any(|existing| existing == name) {
+            return Err(format!("duplicate relation `{name}`").into());
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
 fn capture_count(
     context: &mut rhai::EvalContext,
     captures: &syntax::SyntaxCaptures<'_>,
@@ -952,7 +995,11 @@ fn handle_find(
     let limit = capture_count(context, captures, "limit")?;
     let tail = capture_count(context, captures, "tail")?;
 
+    let relations = relation_names(captures)?;
     if has("count") || has("exists") {
+        if !relations.is_empty() {
+            return Err("count and exists cannot load relations with `with`".into());
+        }
         if !order.is_empty() || offset.is_some() {
             return Err("count and exists cannot be ordered or offset".into());
         }
@@ -1035,6 +1082,15 @@ fn handle_find(
             offset,
             limit: requested,
         })
+    };
+    let read = if relations.is_empty() {
+        read
+    } else {
+        Read::With {
+            read: Box::new(read),
+            relations,
+            max_related: array_limit,
+        }
     };
     match backend.read(model, read, max_rows)? {
         ReadResult::Records(mut records) if records.len() <= result_limit => {

@@ -614,7 +614,7 @@ fn mismatched_backend_result_shapes_are_errors() {
         ) -> Result<ReadResult, Box<EvalAltResult>> {
             Ok(match read {
                 Read::Key(_) => ReadResult::Records(Vec::new()),
-                Read::Filter(_) | Read::Selection(_) | Read::Count(_) => {
+                Read::Filter(_) | Read::Selection(_) | Read::Count(_) | Read::With { .. } => {
                     ReadResult::Record(Map::new())
                 }
             })
