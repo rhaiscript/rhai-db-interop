@@ -941,6 +941,7 @@ through a console, and the Rails-console ergonomics comparison.
 
 - Deferred: upsert, bulk insert, savepoints, and named connections.
 - Decision: one backend (one adapter, one pool) per engine; models cannot span backends. Enabling more than one of `db-sea-orm`, `db-sqlx`, `db-diesel` is a `compile_error!` (`src/lib.rs`). Test and CI runs must enable one adapter at a time (no `--all-features`).
+- Decision: `with` is SeaORM-only. SQLx and Diesel deliberately reject it with an explicit error because they have no relation layer; implementing it would need relation metadata, a registration API and hand-written batched reads. Revisit only if a real SQLx/Diesel user needs relations (likely one neutral helper in `plan.rs`).
 - Define exact null, string-comparison, ordering, and type-conversion semantics
   across backends, consistent with the explicit null rules above.
 - Verify which backends can provide stored insert results and consistent update
