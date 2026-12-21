@@ -33,6 +33,7 @@ The crate itself (no feature flags) provides the backend-neutral syntax. An appl
 | Standalone filter names | Must be database columns, not Rhai variables or constants. Variables can still supply values (`where age > minimum`) |
 | Explicit tautologies | `where cond == true` is allowed and can match every row |
 | `with` (SeaORM only) | `with a, b` (up to 8, no duplicates) follows `order` and precedes `offset`/shape. Allowed on keyed, filtered and `first`/`last`/`limit`/`tail` reads; rejected with `count`/`exists` and writes. Each record gains one key per relation: an array of maps (has-many) or a map/`()` (has-one, belongs-to). More than the row cap of related rows for one parent is an error. Unknown relations error; SQLx and Diesel reject `with` |
+| Lazy relations | `@@model where f` / `@@model::all` (+ optional `order`, `offset`) returns an immutable `Relation` with parameter values captured at construction; no query runs. `@(q) [where] [order] [with] [offset] [shape]` extends and runs it: `where` is ANDed with the relation's filter, `order`/`offset` may be set only once in total. Read-only (no write body), keyed lookups unsupported, bound to the registration that built it. Works on all adapters |
 
 An operator following an order field can instead parse as a Rhai operation on the query result, so
 the read may run before that operation succeeds or fails.
@@ -118,7 +119,7 @@ array yields false (`in`) or true (`!in`).
 | `truncate(unit)` | `year`, `month`, `day`; timestamps also `hour`, `minute`, `second` |
 | `format(pattern)` | `%Y %m %d %%`; timestamps also `%H %M %S` (UTC). Double quotes, backslashes, control characters and other directives are rejected |
 | `today()`, `now()` | Database's current UTC date/timestamp. SQLite's `now()` has millisecond resolution |
-| Not implemented | Other date/time functions and lazy relations |
+| Not implemented | Other date/time functions |
 
 ## 5. SQLite timestamps
 

@@ -210,7 +210,7 @@ starting keyword, so extend the combined `@` grammar rather than registering
 another parser. The graph-based generator avoids the old exponential path
 expansion. By user decision, the current grammar supports 16 key components,
 32 sort keys and 64 inline assignments; repetitions remain bounded. `@>` is
-implemented for transactions; `@@` remains a prototype.
+implemented for transactions; `@@`/`@(q)` are implemented (Phase 6).
 
 The remaining syntax is intended design, **not yet a validated formal
 grammar**.
@@ -892,9 +892,17 @@ Design notes:
 
 ### Lazy relations
 
-Described in "Lazy composition" above (`@@`, `@(q)`): an immutable, read-only,
-parameter-capturing selection. Depends on the `with`/selection design being
-settled so deferred queries can carry the same clauses.
+Described in "Lazy composition" above (`@@`, `@(q)`). **Implemented** (all adapters):
+grammar rules `Lazy` (`@@model (where|::all) order? offset?`) and `Extend`
+(`@(q) where? order? with? offset? shape?`). `@@` returns an immutable `Relation` value
+(`LazyRelation` in `src/lib.rs`: model, optional captured `Condition`, order, offset, and an
+identity of the registering backend `Arc`). `@(q)` reuses `handle_find`, so caps, positional
+ordering, shapes and `with` behave exactly as for `@model`. Decisions: a second `where` is ANDed
+with the relation's; `order`/`offset` may be set once in total (a repeat is an error); no write
+body exists in the grammar, so deferred writes are syntax errors; a relation only runs with the
+registration that built it. Tests: `tests/mock.rs` (capture, combination, conflicts, identity)
+and `tests/relations.rs` (SQLite). Docs updated. Not yet done: lazy relations are not composable
+with other lazy relations (no `@@` from `@(q)`), by design for v1.
 
 ## Phase 7 — Console integration (single console phase)
 
