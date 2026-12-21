@@ -301,6 +301,32 @@ fn lazy_relations_run_against_the_database_and_compose_with_relations() {
 }
 
 #[test]
+fn lazy_relations_reuse_and_respect_the_row_cap() {
+    let engine = engine(2);
+    // One relation runs repeatedly; each run applies the cap on its own.
+    assert_eq!(
+        engine
+            .eval::<i64>(
+                "let q = @@authors where id >= 2; \
+                 @(q).len() + @(q).len()"
+            )
+            .unwrap(),
+        4
+    );
+    assert!(engine
+        .eval::<Array>("let q = @@authors::all; @(q)")
+        .unwrap_err()
+        .to_string()
+        .contains("array limit"));
+    assert_eq!(
+        engine
+            .eval::<i64>("let q = @@authors::all; @(q) count")
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
 fn has_many_nests_an_array_per_parent_and_keeps_order() {
     let engine = engine(100);
     let authors: Array = engine.eval("@authors::all order -id with posts").unwrap();
