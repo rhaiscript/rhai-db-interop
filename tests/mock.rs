@@ -508,6 +508,70 @@ fn order_supports_direction_alternatives_per_field() {
 }
 
 #[test]
+fn lazy_relations_capture_values_and_extend_on_execution() {
+    let (engine, backend) = setup();
+    // Building runs nothing and captures `min` now, not when `@(q)` runs.
+    let rows = engine
+        .eval::<rhai_db_interop::rhai::Array>(
+            "let min = 18; let q = @@users where age >= min order name; min = 99; \
+             @(q) where active offset 2",
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let requests = backend.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let (model, Read::Selection(selection)) = &requests[0] else {
+        panic!("expected selection");
+    };
+    assert_eq!(model, "users");
+    assert_eq!(selection.offset, Some(2));
+    assert_eq!(selection.order[0].field, "name");
+    let db::Condition::Binary {
+        op: db::Operator::And,
+        left,
+        ..
+    } = &selection.condition
+    else {
+        panic!(
+            "expected conjunction of both filters, got {:?}",
+            selection.condition
+        );
+    };
+    assert!(format!("{left:?}").contains("18"));
+    drop(requests);
+
+    // The relation is reusable and may be shaped, but extensions that conflict
+    // with what it already sets are rejected before reading.
+    let _ = engine.eval::<Dynamic>("let q = @@users where age > 1; @(q) count");
+    assert!(matches!(
+        backend.requests.lock().unwrap().last(),
+        Some((_, Read::Count(_)))
+    ));
+    assert!(engine
+        .eval::<bool>("let q = @@users::all; @(q) exists")
+        .unwrap());
+    let count = backend.requests.lock().unwrap().len();
+    for script in [
+        "let q = @@users where age > 1 order age; @(q) order name",
+        "let q = @@users where age > 1 offset 1; @(q) offset 2",
+        "let q = 1; @(q)",
+        "let q = @@users where age > 1; @(q) do delete",
+        "@@users where age > 1 do delete",
+        "@@users",
+    ] {
+        assert!(engine.run(script).is_err(), "{script}");
+    }
+    assert_eq!(backend.requests.lock().unwrap().len(), count);
+
+    // A relation cannot run against a different backend registration.
+    let (other, _) = setup();
+    let q = engine.eval::<Dynamic>("@@users where age > 1").unwrap();
+    let mut scope = Scope::new();
+    scope.push("q", q);
+    assert!(other.run_with_scope(&mut scope, "@(q)").is_err());
+}
+
+#[test]
 fn key_forms_leave_following_access_to_rhai() {
     let (engine, backend) = setup();
     assert_eq!(

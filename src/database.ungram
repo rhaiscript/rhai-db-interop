@@ -1,6 +1,6 @@
 // Rhai allows one custom-syntax parser per starting keyword, so every `@`
 // form (reads, drafts and writes) lives in this single grammar.
-// The first seventeen rules have `@` handlers in `mod.rs`, in the same order.
+// The first nineteen rules have `@` handlers in `mod.rs`, in the same order.
 // Helper rules below them are not registered independently on the engine.
 
 // Keyed reads return one record; the bracket expressions follow primary-key order.
@@ -44,6 +44,12 @@ Begin = '@' '>' 'begin'
 Commit = '@' '>' 'commit'
 Rollback = '@' '>' 'rollback'
 Transaction = '@' '>' 'transaction' body:'$block$'
+
+// A lazy relation captures its filter and parameter values without running a
+// query. `@(q)` extends it with more clauses and executes it. Neither form
+// takes a write body, so deferred writes are a syntax error.
+Lazy = '@' '@' model:'$ident$' (Filter | All) Order? Offset?
+Extend = '@' '(' lazy:'$expr$' ')' Filter? Order? With? Offset? Shape?
 
 // Each helper must begin with a literal: the generator also emits a standalone
 // registration for every rule.

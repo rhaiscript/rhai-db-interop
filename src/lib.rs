@@ -656,6 +656,10 @@ pub fn register_with_limit(
     let commit_backend = Arc::clone(&backend);
     let rollback_backend = Arc::clone(&backend);
     let transaction_backend = Arc::clone(&backend);
+    let lazy_backend = Arc::clone(&backend);
+    let extend_backend = Arc::clone(&backend);
+    let backend_id = Arc::as_ptr(&backend).cast::<()>() as usize;
+    engine.register_type_with_name::<LazyRelation>("Relation");
     syntax::register__rule(
         engine,
         move |context, captures| {
@@ -725,9 +729,17 @@ pub fn register_with_limit(
                 ReadResult::Count(_) => Err("backend returned a count for a keyed read".into()),
             }
         },
-        move |context, captures| handle_find(context, backend.as_ref(), &captures, array_limit),
         move |context, captures| {
-            handle_find(context, find_all_backend.as_ref(), &captures, array_limit)
+            handle_find(context, backend.as_ref(), &captures, array_limit, None)
+        },
+        move |context, captures| {
+            handle_find(
+                context,
+                find_all_backend.as_ref(),
+                &captures,
+                array_limit,
+                None,
+            )
         },
         move |context, captures| handle_draft(context, draft_backend.as_ref(), &captures),
         move |context, captures| handle_insert(context, insert_backend.as_ref(), &captures, false),
@@ -883,6 +895,16 @@ pub fn register_with_limit(
                 }
             }
         },
+        move |context, captures| handle_lazy(context, lazy_backend.as_ref(), backend_id, &captures),
+        move |context, captures| {
+            handle_extend(
+                context,
+                extend_backend.as_ref(),
+                backend_id,
+                &captures,
+                array_limit,
+            )
+        },
     )
 }
 
@@ -944,27 +966,22 @@ fn capture_count(
         .map_err(|_| format!("{name} must be non-negative").into())
 }
 
-fn handle_find(
-    context: &mut rhai::EvalContext,
-    backend: &dyn Backend,
-    captures: &syntax::SyntaxCaptures<'_>,
-    array_limit: usize,
-) -> Result<Dynamic, Box<EvalAltResult>> {
-    let model = model_name(captures)?;
-    let metadata = backend.model(model)?;
-    // `::all` has no filter; every row matches.
-    let condition = if captures
-        .captures
-        .iter()
-        .any(|capture| capture.name == "filter")
-    {
-        let predicate = capture_expression(captures, "filter")?;
-        expression::translate_filter(context, predicate, &metadata)?
-    } else {
-        Condition::Value(Dynamic::from(true))
-    };
-    let has = |name: &str| captures.captures.iter().any(|capture| capture.name == name);
+/// A read-only selection built by `@@model where ...`, with parameter values
+/// captured at construction. `@(relation)` extends and runs it.
+#[derive(Clone, Debug)]
+struct LazyRelation {
+    /// Identifies the backend that built it; a relation cannot run elsewhere.
+    backend: usize,
+    model: String,
+    condition: Option<Condition>,
+    order: Vec<SortKey>,
+    offset: Option<usize>,
+}
 
+fn parse_sort(
+    captures: &syntax::SyntaxCaptures<'_>,
+    metadata: &Model,
+) -> Result<Vec<SortKey>, Box<EvalAltResult>> {
     let mut order: Vec<SortKey> = Vec::new();
     for capture in captures
         .captures
@@ -981,7 +998,7 @@ fn handle_find(
             _ => return Err("invalid sort key".into()),
         };
         let field = expr.get_string_value().ok_or("invalid sort field")?;
-        validate_field(&metadata, field)?;
+        validate_field(metadata, field)?;
         let key = SortKey {
             field: field.to_owned(),
             direction,
@@ -991,7 +1008,103 @@ fn handle_find(
         }
         order.push(key);
     }
-    let offset = capture_count(context, captures, "offset")?;
+    Ok(order)
+}
+
+fn captured_filter(
+    context: &mut rhai::EvalContext,
+    captures: &syntax::SyntaxCaptures<'_>,
+    metadata: &Model,
+) -> Result<Option<Condition>, Box<EvalAltResult>> {
+    if !captures
+        .captures
+        .iter()
+        .any(|capture| capture.name == "filter")
+    {
+        return Ok(None);
+    }
+    let predicate = capture_expression(captures, "filter")?;
+    expression::translate_filter(context, predicate, metadata).map(Some)
+}
+
+fn handle_lazy(
+    context: &mut rhai::EvalContext,
+    backend: &dyn Backend,
+    backend_id: usize,
+    captures: &syntax::SyntaxCaptures<'_>,
+) -> Result<Dynamic, Box<EvalAltResult>> {
+    let model = model_name(captures)?;
+    let metadata = backend.model(model)?;
+    Ok(Dynamic::from(LazyRelation {
+        backend: backend_id,
+        model: model.to_owned(),
+        condition: captured_filter(context, captures, &metadata)?,
+        order: parse_sort(captures, &metadata)?,
+        offset: capture_count(context, captures, "offset")?,
+    }))
+}
+
+fn handle_extend(
+    context: &mut rhai::EvalContext,
+    backend: &dyn Backend,
+    backend_id: usize,
+    captures: &syntax::SyntaxCaptures<'_>,
+    array_limit: usize,
+) -> Result<Dynamic, Box<EvalAltResult>> {
+    let value = context.eval_expression_tree(capture_expression(captures, "lazy")?)?;
+    let base = value
+        .try_cast::<LazyRelation>()
+        .ok_or("`@(...)` requires a lazy relation created with `@@`")?;
+    if base.backend != backend_id {
+        return Err("lazy relation belongs to a different database backend".into());
+    }
+    handle_find(context, backend, captures, array_limit, Some(&base))
+}
+
+fn handle_find(
+    context: &mut rhai::EvalContext,
+    backend: &dyn Backend,
+    captures: &syntax::SyntaxCaptures<'_>,
+    array_limit: usize,
+    base: Option<&LazyRelation>,
+) -> Result<Dynamic, Box<EvalAltResult>> {
+    let model = match base {
+        Some(base) => base.model.as_str(),
+        None => model_name(captures)?,
+    };
+    let metadata = backend.model(model)?;
+    // `::all` has no filter; every row matches. A lazy relation's filter is
+    // combined with the extension's by conjunction.
+    let condition = match (
+        base.and_then(|base| base.condition.clone()),
+        captured_filter(context, captures, &metadata)?,
+    ) {
+        (Some(left), Some(right)) => Condition::Binary {
+            op: Operator::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        (Some(condition), None) | (None, Some(condition)) => condition,
+        (None, None) => Condition::Value(Dynamic::from(true)),
+    };
+    let has = |name: &str| captures.captures.iter().any(|capture| capture.name == name);
+
+    let mut order = parse_sort(captures, &metadata)?;
+    let mut offset = capture_count(context, captures, "offset")?;
+    if let Some(base) = base {
+        if !base.order.is_empty() {
+            if !order.is_empty() {
+                return Err("the lazy relation already has an order".into());
+            }
+            order = base.order.clone();
+        }
+        if base.offset.is_some() {
+            if offset.is_some() {
+                return Err("the lazy relation already has an offset".into());
+            }
+            offset = base.offset;
+        }
+    }
     let limit = capture_count(context, captures, "limit")?;
     let tail = capture_count(context, captures, "tail")?;
 

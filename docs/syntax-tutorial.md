@@ -140,6 +140,25 @@ registered by the host (see the [SeaORM guide](sea-orm.md#3-register-models)). E
 relation may return at most the row cap (default 100) per parent, otherwise the read fails.
 SQLx and Diesel reject `with`.
 
+### Lazy relations (`@@`, `@(q)`)
+
+```js
+let min = 18;
+let adults = @@users where age >= min order name;   // builds a query; nothing runs yet
+min = 99;                                           // `adults` already captured 18
+let some = @(adults) where active limit 10;         // runs: age >= 18 AND active
+@(adults) with posts first                          // extensions: where, order, with, offset, shape
+@(adults) count
+```
+
+`@@model where ...` (or `@@model::all`, with optional `order` and `offset`) captures its filter and
+parameter values and returns an immutable `Relation`. `@(q)` takes more clauses and runs the read
+like `@model`. A second `where` is combined with the first by `and`. `order` and `offset` may be
+given once in total: an extension that repeats one the relation already set is an error. The row
+cap still applies. A relation is read-only, so `@@... do update` and `@(q) do delete` are syntax
+errors, and it can only be run with the registration that built it. It works on every adapter
+(`with` still needs SeaORM).
+
 ## 6. Drafts and inserts
 
 ```js
@@ -221,7 +240,7 @@ Prints fields, types, key order and known nullability/defaults via `print`, and 
 | Filtering inside JSON documents | JSON fields are read and written as text; parse in Rhai with `parse_json` |
 | Calculated columns, column aliases | Compute in Rhai after the read |
 | `GROUP BY`, aggregates (`sum`, `avg`, ...) | Only `count` and `exists` |
-| Joins, lazy relations | Planned. `with` relations: SeaORM only, see section 5 |
+| Joins | Not available. `with` relations: SeaORM only, see section 5 |
 | `HAVING`, window functions, CTEs (`WITH`) | Not available |
 | `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT` | Dedupe or combine in Rhai. A `distinct field` shape returning an array of values is a possible future addition |
 | Subqueries (`IN (SELECT ...)`, scalar subqueries) | Run one read, pass the result as a variable |

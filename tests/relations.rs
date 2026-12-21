@@ -270,6 +270,37 @@ fn mysql_relations_including_composite_keys() {
 }
 
 #[test]
+fn lazy_relations_run_against_the_database_and_compose_with_relations() {
+    let engine = engine(100);
+    // The filter value is captured at construction and combined with the extension's.
+    let ids: Vec<i64> = engine
+        .eval::<Array>(
+            "let min = 2; let q = @@authors where id >= min order id; min = 99; \
+             @(q) where id < 4 with posts",
+        )
+        .unwrap()
+        .iter()
+        .map(|author| author.clone_cast::<Map>()["id"].as_int().unwrap())
+        .collect();
+    assert_eq!(ids, [2, 3]);
+    assert_eq!(
+        engine
+            .eval::<i64>(
+                "let q = @@authors where id >= 2; \
+                 (@(q) order id with posts first).posts.len() + @(q) count"
+            )
+            .unwrap(),
+        1 + 2
+    );
+    assert!(engine
+        .eval::<bool>("let q = @@authors where id == 3; @(q) exists")
+        .unwrap());
+    assert!(!engine
+        .eval::<bool>("let q = @@authors where id == 3; @(q) where id == 1 exists")
+        .unwrap());
+}
+
+#[test]
 fn has_many_nests_an_array_per_parent_and_keeps_order() {
     let engine = engine(100);
     let authors: Array = engine.eval("@authors::all order -id with posts").unwrap();
