@@ -213,6 +213,7 @@ fn check_relations(engine: &Engine) {
             .unwrap(),
         "three"
     );
+    check_lazy(engine);
 }
 
 #[test]
@@ -269,9 +270,7 @@ fn mysql_relations_including_composite_keys() {
         .unwrap();
 }
 
-#[test]
-fn lazy_relations_run_against_the_database_and_compose_with_relations() {
-    let engine = engine(100);
+fn check_lazy(engine: &Engine) {
     // The filter value is captured at construction and combined with the extension's.
     let ids: Vec<i64> = engine
         .eval::<Array>(
@@ -298,6 +297,11 @@ fn lazy_relations_run_against_the_database_and_compose_with_relations() {
     assert!(!engine
         .eval::<bool>("let q = @@authors where id == 3; @(q) where id == 1 exists")
         .unwrap());
+}
+
+#[test]
+fn sqlite_lazy_relations_run_against_the_database_and_compose_with_relations() {
+    check_lazy(&engine(100));
 }
 
 #[test]
