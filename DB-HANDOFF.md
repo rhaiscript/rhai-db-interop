@@ -928,9 +928,15 @@ with the mock backend only): `ReadOnlyMode` + `read_only` (a runtime-toggled
 alternative to static `register_read_only`), `confirm_mutations` with
 `describe_mutation`/`is_broad_mutation` (the host supplies the prompt),
 `complete_models` (via `model_names`) / `complete_fields`, and
-`format_result`/`format_records` (tables; `()` shown as `NULL`). Still not done:
-actual REPL wiring, REPL testing, backend-failure and rollback workflow tests
-through a console, and the Rails-console ergonomics comparison.
+`format_result`/`format_records` (tables; `()` shown as `NULL`), and `Repl`: a
+dependency-free, line-oriented loop over any `BufRead`/`Write` (persistent scope,
+`:help`/`:models`/`:fields`/`:readonly`/`:quit` plus host commands, error-and-continue,
+`\` continuation, `on_exit` cleanup such as `rollback_if_open`). `examples/repl.rs`
+wires it all to a SeaORM SQLite session. Tests drive `Repl` in process (`tests/mock.rs`,
+`tests/sea_orm.rs`): lookup, preview, update, insert, rollback, backend failure,
+read-only toggle and exit cleanup. Still not done: interactive terminal testing with a
+line editor (key-based completion, history), wiring into the `rhai-console` host
+(reference patch only), and the Rails-console ergonomics comparison.
 
 ## JSON and array fields
 

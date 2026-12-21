@@ -205,6 +205,94 @@ async fn transaction_backend() -> SeaOrmBackend {
     backend
 }
 
+// Runs `lines` through a REPL over a fresh session and returns its output.
+fn repl_output(
+    engine: &Engine,
+    backend: Arc<dyn Backend>,
+    session: &Arc<SeaOrmBackend>,
+    lines: &str,
+) -> String {
+    let mut output = Vec::new();
+    db::console::Repl::new(engine, backend)
+        .prompt("")
+        .on_exit(|| session.rollback_if_open())
+        .run(lines.as_bytes(), &mut output)
+        .unwrap();
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn sqlite_repl_runs_transaction_workflows_and_cleans_up_on_exit() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let backend = runtime.block_on(transaction_backend());
+    let session = Arc::new(backend.session());
+    let other = engine(Arc::new(backend.session()), 100);
+    let mode = db::console::ReadOnlyMode::new(false);
+    let guarded = db::console::read_only(session.clone(), &mode);
+    let mut engine = Engine::new();
+    db::register(&mut engine, guarded.clone()).unwrap();
+
+    // Lookup, preview and rollback, with a failing line in the middle that
+    // leaves the session and its transaction usable.
+    let out = repl_output(
+        &engine,
+        guarded.clone(),
+        &session,
+        "@users[42].age\n@>begin\n@users[42] do update age = 31\n@users[99].age\n\
+         @users[42].age\n@>rollback\n@users[42].age\n",
+    );
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "30",
+            "1",
+            "error: Runtime error: record not found",
+            "31",
+            "30"
+        ],
+        "{out}"
+    );
+
+    // Insert and update commit; results print as tables, with NULL for ().
+    let out = repl_output(
+        &engine,
+        guarded.clone(),
+        &session,
+        "@>transaction { @users[7] do insert name = \"Zed\", age = 5, active = false }\n\
+         @users::all order id\n",
+    );
+    assert!(out.contains("NULL"), "{out}");
+    assert!(out.contains("Zed"), "{out}");
+
+    // Exiting with a transaction open (end of input) rolls it back, and says so.
+    let out = repl_output(
+        &engine,
+        guarded.clone(),
+        &session,
+        "@>begin\n@users[42] do update age = 77\n",
+    );
+    assert!(out.contains("rolled back the open transaction"), "{out}");
+    assert_eq!(other.eval::<i64>("@users[42].age").unwrap(), 30);
+    assert_eq!(other.eval::<i64>("@users[7].age").unwrap(), 5);
+
+    // The read-only switch applies mid-session through `:readonly`.
+    let mut output = Vec::new();
+    db::console::Repl::new(&engine, guarded)
+        .prompt("")
+        .read_only(mode)
+        .run(
+            ":readonly on\n@users[42] do update age = 1\n:readonly off\n@users[42] do update age = 2\n"
+                .as_bytes(),
+            &mut output,
+        )
+        .unwrap();
+    let out = String::from_utf8(output).unwrap();
+    assert!(out.contains("read-only is on"), "{out}");
+    assert!(out.contains("read-only mode"), "{out}");
+    assert!(out.contains("read-only is off"), "{out}");
+    assert_eq!(other.eval::<i64>("@users[42].age").unwrap(), 2);
+}
+
 #[test]
 fn describe_uses_entity_metadata_without_querying_a_table() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

@@ -21,11 +21,12 @@ Well suited to **admin consoles**: a compact, guarded query language for operato
 - Guard rails: `::all` required for unfiltered writes, row cap, read-only mode, mutation hooks
 - Transactions: `@>begin`/`@>commit`/`@>rollback`, `@>transaction { }`
 - Introspection: `@users describe`, model-name listing for completion
+- Console helpers and a ready-made line REPL (`db::console::Repl`, `examples/repl.rs`)
 - Adapters for SeaORM, SQLx and Diesel (SQLite, PostgreSQL, MySQL), or implement `Backend`
 
 > [!NOTE]
 > Reads return whole records as maps (pick fields in Rhai). Calculated columns, column aliases,
-> aggregates, joins and relations are not supported; see
+> aggregates and joins are not supported (`with` relations: SeaORM only); see
 > [what is not supported](docs/syntax-tutorial.md#12-what-is-not-supported).
 
 ## Quick start
