@@ -7,6 +7,7 @@
 use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use chrono_tz::Tz;
 use rhai::Dynamic;
+use sea_query::extension::postgres::PgBinOper;
 use sea_query::{
     Alias, ArrayType, BinOper, ColumnRef, ColumnType, Expr, ExprTrait, Func, LikeExpr,
     Query as SqlQuery, Value,
@@ -825,7 +826,11 @@ pub(crate) fn expression(
                         .into()),
                 }
             }
-            Function::Contains | Function::StartsWith | Function::EndsWith | Function::Like => {
+            Function::Contains
+            | Function::StartsWith
+            | Function::EndsWith
+            | Function::Like
+            | Function::ILike => {
                 match arguments.as_slice() {
                     [Condition::Field(name), Condition::Value(needle)]
                         if matches!(cols.column_type(name)?, ColumnType::Array(_)) =>
@@ -859,10 +864,17 @@ pub(crate) fn expression(
                         let haystack = expression(cols, haystack, None, dialect, timezone)?;
                         if needle.is_unit() {
                             // LIKE NULL remains unknown, including under NOT.
-                            Ok(haystack.binary(BinOper::Like, Expr::val(Value::String(None))))
+                            Ok(haystack.binary(
+                                if *function == Function::ILike && dialect == Dialect::Postgres {
+                                    BinOper::PgOperator(PgBinOper::ILike)
+                                } else {
+                                    BinOper::Like
+                                },
+                                Expr::val(Value::String(None)),
+                            ))
                         } else if needle.is_string() {
                             let text = needle.clone_cast::<String>();
-                            if *function != Function::Like {
+                            if !matches!(function, Function::Like | Function::ILike) {
                                 // Containment treats LIKE metacharacters as literal.
                                 let escaped = text
                                     .replace('!', "!!")
@@ -875,6 +887,16 @@ pub(crate) fn expression(
                                     _ => unreachable!(),
                                 };
                                 Ok(haystack.like(LikeExpr::new(pattern).escape('!')))
+                            } else if *function == Function::ILike {
+                                // A LIKE pattern is passed through without escaping wildcards.
+                                if dialect == Dialect::Postgres {
+                                    Ok(haystack.binary(PgBinOper::ILike, Expr::val(text)))
+                                } else {
+                                    let lower =
+                                        |expr: Expr| Func::cust(Alias::new("LOWER")).arg(expr);
+                                    Ok(Expr::expr(lower(haystack))
+                                        .binary(BinOper::Like, Expr::expr(lower(Expr::val(text)))))
+                                }
                             } else {
                                 // A LIKE pattern is passed through without escaping wildcards.
                                 Ok(haystack.like(text))
@@ -884,6 +906,40 @@ pub(crate) fn expression(
                         }
                     }
                     _ => Err("SeaORM string matching requires a captured search value".into()),
+                }
+            }
+            Function::Matches => {
+                let [haystack, Condition::Value(pattern)] = arguments.as_slice() else {
+                    return Err("SeaORM regex matching requires a captured pattern".into());
+                };
+                let is_text = match haystack {
+                    Condition::Value(value) => value.is_string() || value.is_unit(),
+                    _ => field_type(cols, haystack)?
+                        .is_some_and(|ty| common_type(&ty) == FieldType::String),
+                };
+                if !is_text {
+                    return Err("regex matching requires a text expression".into());
+                }
+                if !pattern.is_string() && !pattern.is_unit() {
+                    return Err("regex matching requires a string pattern".into());
+                }
+                let haystack = expression(cols, haystack, None, dialect, timezone)?;
+                let pattern = if pattern.is_unit() {
+                    Value::String(None)
+                } else {
+                    Value::String(Some(pattern.clone_cast::<String>()))
+                };
+                match dialect {
+                    Dialect::Postgres => {
+                        Ok(haystack
+                            .binary(BinOper::PgOperator(PgBinOper::Regex), Expr::val(pattern)))
+                    }
+                    Dialect::MySql => Ok(Func::cust(Alias::new("REGEXP_LIKE"))
+                        .arg(haystack)
+                        .arg(Expr::val(pattern))
+                        .arg(Expr::cust("'c'"))
+                        .into()),
+                    Dialect::Sqlite => Err("regex matching is not supported on SQLite".into()),
                 }
             }
             Function::Coalesce => {

@@ -580,6 +580,8 @@ fn exercise(db: DatabaseConnection, postgres: bool) {
         ("@users where name.ends_with(\"a\") count", 1),
         ("@users where name.contains(\"%_!\") count", 1),
         ("@users where name like \"A%\" count", 2),
+        ("@users where name ilike \"a%\" count", 2),
+        ("@users where name ilike () count", 0),
         ("@users where name.trim == \"Ann\" count", 1),
         ("@users where name.substring(1, 2) == \"An\" count", 1),
         (

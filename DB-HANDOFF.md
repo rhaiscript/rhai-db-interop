@@ -304,9 +304,13 @@ needles; a field expression used as the needle explicitly errors until supported
 In contrast, `name like "Ann%"` passes a raw SQL `LIKE` pattern: `%` and `_`
 retain their native wildcard meaning. Both matching forms use native collation
 and SQL null behavior. The SeaORM adapter currently accepts a captured string
-or null pattern, not a field expression. DB registration installs `like` as
-an engine-wide custom operator at `in` precedence; this reserves the name and
-may replace an existing custom operator of that name. No non-DB implementation
+or null pattern, not a field expression. `ilike` is the case-insensitive
+variant: `ILIKE` on PostgreSQL, `LOWER(x) LIKE LOWER(pattern)` elsewhere. DB
+registration installs `like`, `ilike` and `matches` as engine-wide custom
+operators at `in` precedence; this reserves the names and may replace existing
+custom operators of those names. `matches` is a regex match using the database's
+own syntax: `~` on PostgreSQL, `REGEXP_LIKE(.., 'c')` on MySQL, an error on
+SQLite (no built-in regex). Tests are in `tests/regex.rs`. No non-DB implementation
 is registered.
 
 ### Expressions, functions, and date/time
@@ -790,25 +794,25 @@ Exercise equivalent reads, writes, type conversions, and transaction
 guarantees with real databases.
 
 - **Diesel status:** implemented (`db-diesel`, `src/diesel.rs`) over
-  application-supplied r2d2 pools (`DieselPool`, SQLite/PostgreSQL), with
+  application-supplied r2d2 pools (`DieselPool`, SQLite/PostgreSQL/MySQL), with
   `sea-query` as an internal SQL builder (user choice; not exposed). It is
   synchronous (no tokio). SQL is bound through a custom `QueryFragment`
-  (`DynQuery`) and rows are decoded with `Row::get_value`. Table definition
+  (`DynQuery`) and rows are decoded with `Row::get_value`. SQLite, PostgreSQL
+  and MySQL are supported (MySQL: see Phase 6). Table definition
   and request planning are shared with SQLx in `src/plan.rs`
   (`DieselTable`/`SqlxTable` are the same type). Tests are ported from SQLx
   (`tests/diesel*.rs`): SQLite 66 passed; PostgreSQL tests also passed
   locally against PostgreSQL 16 in a container (87 passed, 2 skipped; the
   fix needed was binding unsigned values on PostgreSQL). r2d2 pools cannot be closed, so no closed-pool test exists;
   an unreachable pool reports "database connection is closed or unavailable".
-  Dependency advisory checks for `diesel` are outstanding.
-- **Status:** SQLx is implemented (`db-sqlx`, `src/sqlx.rs`) for SQLite and
-  PostgreSQL pools; Diesel and REST remain. SQL translation (expressions,
+- **Status:** SQLx is implemented (`db-sqlx`, `src/sqlx.rs`) for SQLite,
+  PostgreSQL and MySQL pools. Only REST remains for Phase 5. SQL translation (expressions,
   functions, date/time, value conversion) was moved from `sea_orm.rs` into the
   shared `src/sql.rs` (`sea-query` based, compiled with either adapter), which both
   adapters use. The SQLx worker/session/transaction code is adapted from, not
   shared with, the SeaORM adapter; unify it later if desired. Tables are
   registered with `SqlxTable` (name, `ColumnType`s, flags, key). Inserts use
-  `RETURNING`. MySQL is unsupported. SQLite tests (ported 1:1 from SeaORM,
+  `RETURNING` where supported. SQLite tests (ported 1:1 from SeaORM,
   including cross-backend scenarios) pass locally. The SQLx PostgreSQL tests
   (`tests/sqlx_cross.rs`, ignored, need `RHAI_TEST_POSTGRES_URL`) are wired
   into CI and passed locally against PostgreSQL 16 in a container.
@@ -817,7 +821,7 @@ guarantees with real databases.
   `QueryBuilder` versus optional `sea-query` for dynamic SQL generation before
   choosing (chosen: `sea-query` with `sea-query-sqlx`). Handle dialects, registered identifiers, types, and bound
   parameters safely. Do not promise ORM hooks.
-- **REST:** Use configured per-model routes and filter mappings; do not assume
+- **REST (not started; the only remaining Phase 5 item):** Use configured per-model routes and filter mappings; do not assume
   arbitrary JSON APIs offer database-like queries.
 
 Capabilities are per backend or model. Unsupported operations raise a clear
@@ -979,7 +983,8 @@ numeric test also passed with `LIBSQLITE3_FLAGS=SQLITE_ENABLE_MATH_FUNCTIONS`;
 the default build verified the missing-function errors instead. PostgreSQL and
 MySQL SQL generation was tested, but not execution against those databases.
 
-The Phase 5 (SQLx) work was validated locally (SQLite only; nothing committed):
+The Phase 5 (SQLx) work was validated locally at the time (SQLite only; the
+commands and counts below are historical and have since grown):
 
 ```sh
 cargo test --test db                                          # 34 passed
@@ -994,8 +999,9 @@ SQLx tests mirror SeaORM's (`tests/sqlx.rs`, `sqlx_cross.rs`, with
 SeaORM-shaped shims in `sqlx_compat.rs`/`sqlx_entities.rs`). Intentional
 difference: SQLx inserts use `RETURNING`, so a post-insert trigger cannot cause
 the "inserted record could not be read" error. PostgreSQL tests are compiled
-only. `secret_scanning`, dependency advisory checks for `sqlx`/`sea-query-sqlx`
-and Diesel/REST remain outstanding.
+only (since run against PostgreSQL 16 and MySQL 8.4 containers). Outstanding:
+`secret_scanning` and dependency advisory checks for `sqlx`, `sea-query-sqlx`,
+`diesel` and `serde_json`, and everything for REST.
 
 The ordering-direction change passed 43 SeaORM/SQLite DB tests, 23
 backend-neutral DB tests, targeted clippy, formatting and generator `--check`.

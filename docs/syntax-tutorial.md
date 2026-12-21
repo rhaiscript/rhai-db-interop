@@ -47,6 +47,8 @@ let minimum = 18;
 @users where age > minimum               // variables become bound values
 @users where age in [18, 30]             // IN
 @users where name like "Ann%"            // SQL pattern
+@users where name ilike "ann%"           // SQL pattern, ignoring case
+@users where name matches "^A.n$"        // regex (PostgreSQL, MySQL)
 @users where search in name              // substring
 @users where email == ()                 // IS NULL
 @users where (email ?? "-") == "-"      // COALESCE; coalesce(email, "-") also works
@@ -75,7 +77,7 @@ All forms are equivalent and produce the same SQL.
 | Kind | Functions |
 |---|---|
 | Text | `len`, `upper`, `lower`, `trim`, `concat`, `substring(start[, len])` (1-based), `replace(from, to)`, `+` |
-| Matching | `contains`, `starts_with`, `ends_with` (literal; `%` and `_` are not wildcards), `like` (raw SQL pattern) |
+| Matching | `contains`, `starts_with`, `ends_with` (literal; `%` and `_` are not wildcards), `like` (raw SQL pattern), `ilike` (same, ignoring case), `matches` (regex; PostgreSQL and MySQL only) |
 | Numeric | `abs`, `sign`, `round([digits])`, `floor`, `ceil`, `+ - * / %` |
 | Null | `a ?? b` (or `coalesce(a, b, ...)`), `== ()`, `!= ()` |
 | Array fields (PostgreSQL) | `x in tags` / `x !in tags` (or `tags.contains(x)`), `tags.len` |
