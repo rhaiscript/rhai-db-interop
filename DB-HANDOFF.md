@@ -259,7 +259,10 @@ grammar**.
 !@users where active exists
 ```
 
-`with` (relations) is specified in Phase 6 (implemented for SeaORM).
+`with` (relations) is specified in Phase 6 (implemented for SeaORM; verified on
+SQLite, PostgreSQL and MySQL, including composite-key relations, in
+`tests/relations.rs`. MySQL 8.4 in Docker needs `--mysql-native-password=ON` and
+`ALTER USER ... IDENTIFIED WITH mysql_native_password` because sqlx has no RSA).
 
 Clause order is source → restriction → ordering/with → offset → shape →
 action. `order` must precede `offset`, `limit`, and shape clauses. `first`,
