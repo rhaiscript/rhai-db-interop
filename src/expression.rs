@@ -5,8 +5,8 @@
 //! backend-dependent SQL generation separate from Rhai name resolution.
 
 use rhai::{
-    ASTFlags, ASTNode, Dynamic, EvalAltResult, EvalContext, Expr, Expression, FlowControl, Stmt,
-    StmtBlock, Token,
+    ASTFlags, ASTNode, Dynamic, EvalAltResult, EvalContext, Expr, Expression, FlowControl,
+    Position, Stmt, StmtBlock, Token,
 };
 
 use super::{Condition, DateUnit, Function, Model, Operator, MAX_MEMBERSHIP_VALUES};
@@ -322,6 +322,14 @@ fn requires_database(expression: &Expression<'_>, model: &Model) -> bool {
     required
 }
 
+// Give an error without a script position the position of the offending node.
+pub(super) fn at(mut error: Box<EvalAltResult>, position: Position) -> Box<EvalAltResult> {
+    if error.position().is_none() {
+        error.set_position(position);
+    }
+    error
+}
+
 fn value_of(
     context: &mut EvalContext,
     block: &StmtBlock,
@@ -329,7 +337,10 @@ fn value_of(
 ) -> Result<Condition, Box<EvalAltResult>> {
     match block.statements() {
         [Stmt::Expr(expr)] => translate(context, &Expression::from(&**expr), model),
-        _ => Err("conditional branches must be a single expression".into()),
+        _ => Err(at(
+            "conditional branches must be a single expression".into(),
+            block.position(),
+        )),
     }
 }
 
@@ -401,17 +412,24 @@ pub(super) fn translate_filter(
     let mut error: Option<Box<EvalAltResult>> = None;
     expression.walk(&mut Vec::new(), &mut |path| {
         match path.last().copied() {
-            Some(ASTNode::Expr(Expr::BoolConstant(true, ..))) => {
-                error = Some("literal `where true` is not allowed; use `::all` for every row".into());
+            Some(ASTNode::Expr(expr @ Expr::BoolConstant(true, ..))) => {
+                error = Some(at(
+                    "literal `where true` is not allowed; use `::all` for every row".into(),
+                    expr.position(),
+                ));
             }
-            Some(ASTNode::Expr(Expr::Variable(info, ..)))
+            Some(ASTNode::Expr(expr @ Expr::Variable(info, ..)))
                 if !info.2.is_empty()
                     || !model.fields.iter().any(|field| field.name == info.1.as_str()) =>
             {
-                error = Some(format!(
-                    "standalone filter `{}` must be a database field, not a Rhai variable or constant",
-                    info.1
-                ).into());
+                error = Some(at(
+                    format!(
+                        "standalone filter `{}` must be a database field, not a Rhai variable or constant",
+                        info.1
+                    )
+                    .into(),
+                    expr.position(),
+                ));
             }
             _ => {}
         }
@@ -464,7 +482,7 @@ pub(super) fn translate(
                     return true;
                 }
                 Err(err) => {
-                    error = Some(err);
+                    error = Some(at(err, expr.position()));
                     return false;
                 }
             }
@@ -482,7 +500,7 @@ pub(super) fn translate(
                         None
                     }
                     Err(err) => {
-                        error = Some(err);
+                        error = Some(at(err, expr.position()));
                         return false;
                     }
                 };
@@ -506,14 +524,17 @@ pub(super) fn translate(
                     matches!(expr, Expr::Unit(..)),
                 )),
                 Err(err) => {
-                    error = Some(err);
+                    error = Some(at(err, expr.position()));
                     return false;
                 }
             },
             Expr::And(..) => Ok(Resolved::Operator(Operator::And)),
             Expr::Stmt(block) => {
                 let [Stmt::If(flow, ..)] = block.statements() else {
-                    error = Some("unsupported statement in database expression".into());
+                    error = Some(at(
+                        "unsupported statement in database expression".into(),
+                        expr.position(),
+                    ));
                     return false;
                 };
                 match translate_if(context, flow, model) {
@@ -523,7 +544,7 @@ pub(super) fn translate(
                         return true;
                     }
                     Err(err) => {
-                        error = Some(err);
+                        error = Some(at(err, expr.position()));
                         return false;
                     }
                 }
@@ -607,8 +628,10 @@ pub(super) fn translate(
                     Some(Token::Divide) => Operator::Divide,
                     Some(Token::Modulo) => Operator::Remainder,
                     _ => {
-                        error =
-                            Some(format!("unsupported database operator `{}`", call.name).into());
+                        error = Some(at(
+                            format!("unsupported database operator `{}`", call.name).into(),
+                            expr.position(),
+                        ));
                         return false;
                     }
                 };
@@ -629,7 +652,10 @@ pub(super) fn translate(
                 }
             }
             _ => {
-                error = Some("unsupported expression in database filter".into());
+                error = Some(at(
+                    "unsupported expression in database filter".into(),
+                    expr.position(),
+                ));
                 return false;
             }
         };
@@ -639,7 +665,7 @@ pub(super) fn translate(
                 true
             }
             Err(err) => {
-                error = Some(err);
+                error = Some(at(err, expr.position()));
                 false
             }
         }

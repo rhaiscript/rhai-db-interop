@@ -320,6 +320,10 @@ is registered.
 
 - Use Rhai `internals`; prefer `walk` where practical. Recognize operators
   using `Token` variants rather than matching strings.
+- Errors carry script positions. Validation errors point at the offending
+  expression (`expression::at`, `validate_field`, `capture_position`). Other
+  errors, such as backend errors, get the model's position from `positioned`
+  in `src/lib.rs`; existing positions are never overwritten.
 - Unsupported expressions and backend capabilities must error explicitly.
   `??` maps to SQL `COALESCE`.
 - A shared function mapping represents common string, numeric, and date/time

@@ -11,7 +11,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use rhai::{Dynamic, Engine, EvalAltResult, Map, ParseError};
+use rhai::{Dynamic, Engine, EvalAltResult, EvalContext, Map, ParseError};
+use syntax::SyntaxCaptures;
+
+type RhaiResult = Result<Dynamic, Box<EvalAltResult>>;
 
 #[cfg(all(feature = "db-decimal", feature = "db-big-decimal"))]
 compile_error!("enable only one of `db-decimal` or `db-big-decimal`");
@@ -665,7 +668,7 @@ pub fn register_with_limit(
     engine.register_type_with_name::<LazyRelation>("Relation");
     syntax::register__rule(
         engine,
-        move |context, captures| {
+        positioned(move |context, captures| {
             let model = capture_expression(&captures, "model")?
                 .get_string_value()
                 .ok_or("invalid model name")?;
@@ -731,11 +734,11 @@ pub fn register_with_limit(
                 ReadResult::Records(_) => Err("backend returned an array for a keyed read".into()),
                 ReadResult::Count(_) => Err("backend returned a count for a keyed read".into()),
             }
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_find(context, backend.as_ref(), &captures, array_limit, None)
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_find(
                 context,
                 find_all_backend.as_ref(),
@@ -743,13 +746,17 @@ pub fn register_with_limit(
                 array_limit,
                 None,
             )
-        },
-        move |context, captures| handle_draft(context, draft_backend.as_ref(), &captures),
-        move |context, captures| handle_insert(context, insert_backend.as_ref(), &captures, false),
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
+            handle_draft(context, draft_backend.as_ref(), &captures)
+        }),
+        positioned(move |context, captures| {
+            handle_insert(context, insert_backend.as_ref(), &captures, false)
+        }),
+        positioned(move |context, captures| {
             handle_insert(context, keyed_insert_backend.as_ref(), &captures, true)
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_update(
                 context,
                 keyed_update_backend.as_ref(),
@@ -757,8 +764,8 @@ pub fn register_with_limit(
                 UpdateTarget::Key,
                 false,
             )
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_update(
                 context,
                 filtered_update_backend.as_ref(),
@@ -766,8 +773,8 @@ pub fn register_with_limit(
                 UpdateTarget::Filter,
                 false,
             )
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_update(
                 context,
                 all_update_backend.as_ref(),
@@ -775,8 +782,8 @@ pub fn register_with_limit(
                 UpdateTarget::All,
                 true,
             )
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_delete(
                 context,
                 keyed_delete_backend.as_ref(),
@@ -784,8 +791,8 @@ pub fn register_with_limit(
                 DeleteTarget::Key,
                 false,
             )
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             handle_delete(
                 context,
                 filtered_delete_backend.as_ref(),
@@ -793,8 +800,8 @@ pub fn register_with_limit(
                 DeleteTarget::Filter,
                 false,
             )
-        },
-        move |_, captures| {
+        }),
+        positioned(move |_, captures| {
             let model = model_name(&captures)?;
             handle_mutation_result(
                 all_delete_backend.as_ref(),
@@ -804,8 +811,8 @@ pub fn register_with_limit(
                     all: true,
                 },
             )
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             let name = model_name(&captures)?;
             let model = describe_backend.model(name)?;
             let details = describe_backend.describe(name)?;
@@ -869,20 +876,20 @@ pub fn register_with_limit(
             }
             context.call_native_fn::<()>("print", (output,))?;
             Ok(Dynamic::UNIT)
-        },
-        move |_, _| {
+        }),
+        positioned(move |_, _| {
             begin_backend.transaction_begin()?;
             Ok(Dynamic::UNIT)
-        },
-        move |_, _| {
+        }),
+        positioned(move |_, _| {
             commit_backend.transaction_commit()?;
             Ok(Dynamic::UNIT)
-        },
-        move |_, _| {
+        }),
+        positioned(move |_, _| {
             rollback_backend.transaction_rollback()?;
             Ok(Dynamic::UNIT)
-        },
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
             let body = capture_expression(&captures, "body")?;
             transaction_backend.transaction_begin_block()?;
             match context.eval_expression_tree(body) {
@@ -899,9 +906,11 @@ pub fn register_with_limit(
                     Err(error)
                 }
             }
-        },
-        move |context, captures| handle_lazy(context, lazy_backend.as_ref(), backend_id, &captures),
-        move |context, captures| {
+        }),
+        positioned(move |context, captures| {
+            handle_lazy(context, lazy_backend.as_ref(), backend_id, &captures)
+        }),
+        positioned(move |context, captures| {
             handle_extend(
                 context,
                 extend_backend.as_ref(),
@@ -909,8 +918,32 @@ pub fn register_with_limit(
                 &captures,
                 array_limit,
             )
-        },
+        }),
     )
+}
+
+/// Attach the position of the model name (else the first captured expression)
+/// to errors that carry none. Backend errors are created without script
+/// context, so this is where they get a position; errors raised at a specific
+/// expression keep their own, more precise position.
+fn positioned<F>(handler: F) -> impl Fn(&mut EvalContext, SyntaxCaptures<'_>) -> RhaiResult
+where
+    F: Fn(&mut EvalContext, SyntaxCaptures<'_>) -> RhaiResult,
+{
+    move |context, captures| {
+        let position = captures
+            .captures
+            .iter()
+            .find(|capture| capture.name == "model")
+            .or_else(|| captures.captures.first())
+            .map_or(rhai::Position::NONE, capture_position);
+        handler(context, captures).map_err(|mut error| {
+            if error.position().is_none() {
+                error.set_position(position);
+            }
+            error
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -936,11 +969,19 @@ fn relation_names(
         .filter(|capture| capture.name == "relation")
     {
         let syntax::SyntaxCaptureValue::Expression(expr) = &capture.value else {
-            return Err("invalid relation".into());
+            return Err(expression::at(
+                "invalid relation".into(),
+                capture_position(capture),
+            ));
         };
-        let name = expr.get_string_value().ok_or("invalid relation name")?;
+        let name = expr
+            .get_string_value()
+            .ok_or_else(|| expression::at("invalid relation name".into(), expr.position()))?;
         if names.iter().any(|existing| existing == name) {
-            return Err(format!("duplicate relation `{name}`").into());
+            return Err(expression::at(
+                format!("duplicate relation `{name}`").into(),
+                expr.position(),
+            ));
         }
         names.push(name.to_owned());
     }
@@ -962,13 +1003,19 @@ fn capture_count(
     let syntax::SyntaxCaptureValue::Expression(expr) = &capture.value else {
         return Err(format!("invalid {name}").into());
     };
-    let value = context
-        .eval_expression_tree(expr)?
-        .as_int()
-        .map_err(|_| -> Box<EvalAltResult> { format!("{name} must be an integer").into() })?;
-    usize::try_from(value)
-        .map(Some)
-        .map_err(|_| format!("{name} must be non-negative").into())
+    let value =
+        context
+            .eval_expression_tree(expr)?
+            .as_int()
+            .map_err(|_| -> Box<EvalAltResult> {
+                expression::at(format!("{name} must be an integer").into(), expr.position())
+            })?;
+    usize::try_from(value).map(Some).map_err(|_| {
+        expression::at(
+            format!("{name} must be non-negative").into(),
+            expr.position(),
+        )
+    })
 }
 
 /// A read-only selection built by `@@model where ...`, with parameter values
@@ -1000,16 +1047,26 @@ fn parse_sort(
             | Group([Expression(expr), Literal("asc")]) => (*expr, SortDirection::Asc),
             Group([Literal("-"), Expression(expr)])
             | Group([Expression(expr), Literal("desc")]) => (*expr, SortDirection::Desc),
-            _ => return Err("invalid sort key".into()),
+            _ => {
+                return Err(expression::at(
+                    "invalid sort key".into(),
+                    capture_position(capture),
+                ))
+            }
         };
-        let field = expr.get_string_value().ok_or("invalid sort field")?;
-        validate_field(metadata, field)?;
+        let field = expr
+            .get_string_value()
+            .ok_or_else(|| expression::at("invalid sort field".into(), expr.position()))?;
+        validate_field(metadata, field, expr.position())?;
         let key = SortKey {
             field: field.to_owned(),
             direction,
         };
         if order.iter().any(|existing| existing.field == key.field) {
-            return Err(format!("duplicate sort field `{}`", key.field).into());
+            return Err(expression::at(
+                format!("duplicate sort field `{}`", key.field).into(),
+                expr.position(),
+            ));
         }
         order.push(key);
     }
@@ -1353,14 +1410,17 @@ fn read_key(
         .into());
     }
     let values = key_captures
-        .into_iter()
+        .iter()
         .map(|capture| match &capture.value {
             syntax::SyntaxCaptureValue::Expression(expr) => context.eval_expression_tree(expr),
             _ => Err("invalid key capture".into()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if values.iter().any(Dynamic::is_unit) {
-        return Err("database key cannot be null".into());
+    if let Some(index) = values.iter().position(Dynamic::is_unit) {
+        return Err(expression::at(
+            "database key cannot be null".into(),
+            capture_position(key_captures[index]),
+        ));
     }
     Ok(values)
 }
@@ -1380,11 +1440,14 @@ fn mutation_values(
             syntax::SyntaxCaptureValue::Expression(expr) => context.eval_expression_tree(expr)?,
             _ => return Err("invalid patch capture".into()),
         };
-        values = value
-            .try_cast::<Map>()
-            .ok_or("insert or update patch must evaluate to a map")?;
+        values = value.try_cast::<Map>().ok_or_else(|| {
+            expression::at(
+                "insert or update patch must evaluate to a map".into(),
+                capture_position(patch),
+            )
+        })?;
         for field in values.keys() {
-            validate_field(metadata, field)?;
+            validate_field(metadata, field, capture_position(patch))?;
         }
         return Ok(values);
     }
@@ -1404,28 +1467,43 @@ fn mutation_values(
     }
     let mut seen = HashSet::new();
     for (field, assigned_value) in fields.into_iter().zip(assigned_values) {
+        let field_position = capture_position(field);
         let field = match &field.value {
-            syntax::SyntaxCaptureValue::Expression(expr) => {
-                expr.get_string_value().ok_or("invalid assignment field")?
+            syntax::SyntaxCaptureValue::Expression(expr) => expr
+                .get_string_value()
+                .ok_or_else(|| expression::at("invalid assignment field".into(), field_position))?,
+            _ => {
+                return Err(expression::at(
+                    "invalid assignment field".into(),
+                    field_position,
+                ))
             }
-            _ => return Err("invalid assignment field".into()),
         };
-        validate_field(metadata, field)?;
+        validate_field(metadata, field, field_position)?;
         if !seen.insert(field.to_owned()) {
-            return Err(format!("field `{field}` is assigned more than once").into());
+            return Err(expression::at(
+                format!("field `{field}` is assigned more than once").into(),
+                field_position,
+            ));
         }
         let value = match &assigned_value.value {
             syntax::SyntaxCaptureValue::Expression(expr) => {
                 match expression::translate(context, expr, metadata)? {
                     Condition::Value(value) => value,
                     _ => {
-                        return Err(
-                            "inline assignment values cannot reference database fields".into()
-                        )
+                        return Err(expression::at(
+                            "inline assignment values cannot reference database fields".into(),
+                            expr.position(),
+                        ))
                     }
                 }
             }
-            _ => return Err("invalid assignment value".into()),
+            _ => {
+                return Err(expression::at(
+                    "invalid assignment value".into(),
+                    capture_position(assigned_value),
+                ))
+            }
         };
         values.insert(field.into(), value);
     }
@@ -1474,15 +1552,26 @@ fn mutation_assignments(
     let mut seen = HashSet::new();
     for ((field, value), operator) in fields.into_iter().zip(values).zip(operators) {
         let syntax::SyntaxCaptureValue::Expression(field) = &field.value else {
-            return Err("invalid assignment field".into());
+            return Err(expression::at(
+                "invalid assignment field".into(),
+                capture_position(field),
+            ));
         };
-        let name = field.get_string_value().ok_or("invalid assignment field")?;
-        validate_field(metadata, name)?;
+        let name = field
+            .get_string_value()
+            .ok_or_else(|| expression::at("invalid assignment field".into(), field.position()))?;
+        validate_field(metadata, name, field.position())?;
         if !seen.insert(name.to_owned()) {
-            return Err(format!("field `{name}` is assigned more than once").into());
+            return Err(expression::at(
+                format!("field `{name}` is assigned more than once").into(),
+                field.position(),
+            ));
         }
         let syntax::SyntaxCaptureValue::Expression(value) = &value.value else {
-            return Err("invalid assignment value".into());
+            return Err(expression::at(
+                "invalid assignment value".into(),
+                capture_position(value),
+            ));
         };
         assignments.push(Assignment {
             field: name.to_owned(),
@@ -1501,11 +1590,25 @@ fn mutation_assignments(
     Ok(assignments)
 }
 
-fn validate_field(metadata: &Model, field: &str) -> Result<(), Box<EvalAltResult>> {
+fn validate_field(
+    metadata: &Model,
+    field: &str,
+    position: rhai::Position,
+) -> Result<(), Box<EvalAltResult>> {
     if metadata.fields.iter().any(|item| item.name == field) {
         Ok(())
     } else {
-        Err(format!("unknown database field `{field}`").into())
+        Err(expression::at(
+            format!("unknown database field `{field}`").into(),
+            position,
+        ))
+    }
+}
+
+fn capture_position(capture: &syntax::SyntaxNamedCapture<'_>) -> rhai::Position {
+    match &capture.value {
+        syntax::SyntaxCaptureValue::Expression(expr) => expr.position(),
+        _ => rhai::Position::NONE,
     }
 }
 
