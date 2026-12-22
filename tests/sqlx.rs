@@ -305,7 +305,7 @@ fn sqlite_block_transactions_commit_values_and_rollback_errors() {
 }
 
 #[test]
-fn sqlite_configured_timezone_parses_offsets_and_rejects_dst_gaps_and_folds() {
+fn sqlite_configured_offset_parses_local_times() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let db = runtime
         .block_on(Database::connect("sqlite::memory:"))
@@ -497,7 +497,7 @@ fn sqlite_timestamp_predicates_compare_instants_without_losing_precision() {
     );
     assert_eq!(
         engine.eval::<String>("@events[17].occurred_at").unwrap(),
-        "2024-02-29T12:30:46.999999999Z"
+        "2024-02-29T12:30:46.999999999"
     );
     assert_eq!(
         engine
@@ -536,8 +536,14 @@ pub(super) fn exercise_configured_timezone(
         .unwrap();
     let mut backend = new_backend(db).unwrap();
     backend.register("events", events::table()).unwrap();
-    backend.set_default_timezone("America/New_York").unwrap();
-    assert!(backend.set_default_timezone("Not/A_Timezone").is_err());
+    backend.set_default_timezone(1439).unwrap();
+    backend.set_default_timezone(-1439).unwrap();
+    backend.set_default_timezone(330).unwrap();
+    for offset in [-1440, 1440, i32::MIN, i32::MAX] {
+        assert!(backend.set_default_timezone(offset).is_err());
+    }
+    let positive_engine = engine(Arc::new(backend.session()), 100);
+    backend.set_default_timezone(-300).unwrap();
     let engine = engine(Arc::new(backend.session()), 100);
     engine
         .run(
@@ -547,15 +553,50 @@ pub(super) fn exercise_configured_timezone(
         .unwrap();
     assert_eq!(
         engine.eval::<String>("@events[1].occurred_at").unwrap(),
-        "2024-01-15T17:00:00Z"
+        "2024-01-15T12:00:00"
     );
     assert_eq!(
         engine.eval::<String>("@events[1].occurred_at_tz").unwrap(),
-        "2024-07-15T16:00:00+00:00"
+        "2024-07-15T17:00:00+00:00"
+    );
+    positive_engine
+        .run("@events[2] do insert occurred_at = \"2024-01-15T12:00:00\", occurred_at_tz = \"2024-01-15T12:00:00\"")
+        .unwrap();
+    assert_eq!(
+        positive_engine
+            .eval::<String>("@events[2].occurred_at")
+            .unwrap(),
+        "2024-01-15T12:00:00"
     );
     assert_eq!(
+        positive_engine
+            .eval::<String>("@events[2].occurred_at_tz")
+            .unwrap(),
+        "2024-01-15T06:30:00+00:00"
+    );
+    engine
+        .run("let value = @events[1].occurred_at; @events[1] do update occurred_at = value")
+        .unwrap();
+    assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at").unwrap(),
+        "2024-01-15T12:00:00"
+    );
+    for script in [
+        "@events[3] do insert occurred_at = \"2024-01-15T12:00:00Z\"",
+        "@events[1] do update occurred_at = datetime(\"2024-01-15T12:00:00Z\")",
+        "@events[1] do update occurred_at = occurred_at_tz",
+    ] {
+        let error = engine.run(script).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot accept an offset"),
+            "{script}: {error}"
+        );
+    }
+    assert_eq!(
         engine
-            .eval::<i64>("@events where occurred_at == datetime(\"2024-01-15T12:00:00\") count",)
+            .eval::<i64>(
+                "@events where id == 1 && occurred_at == datetime(\"2024-01-15T12:00:00\") count",
+            )
             .unwrap(),
         1
     );
@@ -565,33 +606,37 @@ pub(super) fn exercise_configured_timezone(
             .unwrap(),
         1
     );
-    for (local, reason) in [
-        ("2024-03-10T02:30:00", "nonexistent"),
-        ("2024-11-03T01:30:00", "ambiguous"),
+    for script in [
+        "@events where id == 1 && occurred_at_tz.diff_hours(\"2024-07-15T12:00:00\") == 0 count",
+        "@events where id == 1 && occurred_at_tz.diff_months(\"2024-07-15T12:00:00\") == 0 count",
+        "@events where id == 1 && occurred_at.diff_hours(\"2024-01-15T12:00:00\") == 0 count",
     ] {
-        for script in [
-            format!("@events[1] do update occurred_at = \"{local}\""),
-            format!("@events where occurred_at == \"{local}\" count"),
-            format!("@events where occurred_at_tz in [\"{local}\"] count"),
-            format!("@events where occurred_at == datetime(\"{local}\") count"),
-        ] {
-            let error = engine.run(&script).unwrap_err().to_string();
-            assert!(error.contains(reason), "{script}: {error}");
-        }
+        assert_eq!(engine.eval::<i64>(script).unwrap(), 1, "{script}");
     }
     engine
-        .run("@events[1] do update occurred_at = \"2024-03-10T02:30:00-05:00\"")
+        .run("@events[1] do update occurred_at_tz = datetime(\"2024-07-15T11:00:00\").add_hours(1).truncate(\"second\")")
         .unwrap();
     assert_eq!(
+        engine.eval::<String>("@events[1].occurred_at_tz").unwrap(),
+        "2024-07-15T17:00:00+00:00"
+    );
+    let error = engine
+        .run("@events[1] do update occurred_at = \"2024-03-10T02:30:00-05:00\"")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("cannot accept an offset"),
+        "{error}"
+    );
+    assert_eq!(
         engine.eval::<String>("@events[1].occurred_at").unwrap(),
-        "2024-03-10T07:30:00Z"
+        "2024-01-15T12:00:00"
     );
     engine
-        .run("@events[1] do update occurred_at = \"2024-11-03T01:30:00-04:00\"")
+        .run("@events[1] do update occurred_at_tz = \"2024-11-03T01:30:00-04:00\"")
         .unwrap();
     assert_eq!(
-        engine.eval::<String>("@events[1].occurred_at").unwrap(),
-        "2024-11-03T05:30:00Z"
+        engine.eval::<String>("@events[1].occurred_at_tz").unwrap(),
+        "2024-11-03T05:30:00+00:00"
     );
 }
 
@@ -920,7 +965,7 @@ pub(super) fn exercise_date_time_fields(runtime: &tokio::runtime::Runtime, db: D
     }
     assert_eq!(
         engine.eval::<String>("@events[1].occurred_at").unwrap(),
-        "2024-02-29T12:30:45Z"
+        "2024-02-29T12:30:45"
     );
     assert_eq!(
         engine.eval::<String>("@events[1].occurred_at_tz").unwrap(),
@@ -946,13 +991,13 @@ pub(super) fn exercise_date_time_fields(runtime: &tokio::runtime::Runtime, db: D
     );
     assert_eq!(
         engine
-            .eval::<i64>("@events[2] do update occurred_at = \"2025-01-03T08:00:00-05:00\"")
+            .eval::<i64>("@events[2] do update occurred_at = \"2025-01-03T13:00:00\"")
             .unwrap(),
         1
     );
     assert_eq!(
         engine.eval::<String>("@events[2].occurred_at").unwrap(),
-        "2025-01-03T13:00:00Z"
+        "2025-01-03T13:00:00"
     );
     assert_eq!(
         engine
@@ -2234,7 +2279,7 @@ pub(super) fn exercise_mysql_date_time(runtime: &tokio::runtime::Runtime, db: Da
     );
     assert_eq!(
         engine.eval::<String>("@events[1].occurred_at").unwrap(),
-        "2024-02-29T12:30:45Z"
+        "2024-02-29T12:30:45"
     );
     for (script, expected) in [
         ("@events where occurred_at.year == 2024 count", 1),
@@ -2378,13 +2423,13 @@ pub(super) fn exercise_mysql_date_time(runtime: &tokio::runtime::Runtime, db: Da
     assert_eq!(engine.eval::<i64>("@events[1].on_year").unwrap(), 2024);
     assert_eq!(
         engine
-            .eval::<i64>("@events[2] do update occurred_at = \"2025-01-03T08:00:00-05:00\"")
+            .eval::<i64>("@events[2] do update occurred_at = \"2025-01-03T13:00:00\"")
             .unwrap(),
         1
     );
     assert_eq!(
         engine.eval::<String>("@events[2].occurred_at").unwrap(),
-        "2025-01-03T13:00:00Z"
+        "2025-01-03T13:00:00"
     );
     assert_eq!(
         engine

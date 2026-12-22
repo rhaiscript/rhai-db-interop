@@ -69,6 +69,10 @@ let n: i64 = engine.eval("@users where active count")?;
 
 Same API as the [SeaORM guide](sea-orm.md#5-sessions-and-transactions): `backend.session()`,
 `rollback_if_open()`, `db::guard_mutations(..)`, `set_default_timezone(..)`.
+Set a fixed offset before creating sessions with `set_default_timezone(-300)?`
+(minutes east of UTC, from -1439 to 1439) for timezone-aware fields. The default
+is UTC; IANA zones and DST are not supported. Timezone-free fields return
+offset-free strings, preserve offset-free input, and reject offset-bearing writes.
 
 > [!WARNING]
 > In-memory SQLite exists per connection: use `max_size(1)` for `:memory:`.

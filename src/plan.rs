@@ -4,7 +4,6 @@
 //! independent of the driver. Adapters only render it for their dialect,
 //! bind the values and execute it.
 
-use chrono_tz::Tz;
 use rhai::Dynamic;
 #[cfg(feature = "db-mysql")]
 use sea_query::MysqlQueryBuilder;
@@ -276,7 +275,11 @@ impl Statement {
     }
 }
 
-fn key_filters(table: &SqlTable, values: Vec<Dynamic>, timezone: Tz) -> Result<Vec<Expr>, String> {
+fn key_filters(
+    table: &SqlTable,
+    values: Vec<Dynamic>,
+    timezone: chrono::FixedOffset,
+) -> Result<Vec<Expr>, String> {
     if values.len() != table.key.len() || values.is_empty() {
         return Err("invalid number of key components".into());
     }
@@ -302,7 +305,7 @@ fn write_filters(
     all: bool,
     action: &str,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Vec<Expr>, String> {
     let filters = match target {
         None => Vec::new(),
@@ -352,7 +355,7 @@ pub(crate) fn read_plan(
     read: Read,
     max_rows: usize,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
     adapter: &str,
 ) -> Result<Plan, String> {
     if let Read::Count(condition) = read {
@@ -441,7 +444,7 @@ pub(crate) fn mutation_plan(
     table: &SqlTable,
     mutation: Mutation,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
     adapter: &str,
 ) -> Result<Plan, String> {
     match mutation {
@@ -450,6 +453,7 @@ pub(crate) fn mutation_plan(
             let mut columns: Vec<(String, Value)> = Vec::new();
             for (name, value) in values {
                 let ty = table.column_type(&name)?;
+                sql::validate_naive_timestamp_write(table, &Condition::Value(value.clone()), &ty)?;
                 columns.push((
                     name.to_string(),
                     sql::sql_value(&value, Some(&ty), timezone)?,
@@ -461,6 +465,11 @@ pub(crate) fn mutation_plan(
                 }
                 for (name, value) in table.key.iter().zip(key_values) {
                     let ty = table.column_type(name)?;
+                    sql::validate_naive_timestamp_write(
+                        table,
+                        &Condition::Value(value.clone()),
+                        &ty,
+                    )?;
                     let native = sql::sql_value(&value, Some(&ty), timezone)?;
                     columns.retain(|(existing, _)| existing != name);
                     columns.push((name.clone(), native));
@@ -541,6 +550,7 @@ pub(crate) fn mutation_plan(
                     },
                     None => assignment.value,
                 };
+                sql::validate_naive_timestamp_write(table, &value, &ty)?;
                 let expr = sql::expression(table, &value, Some(&ty), dialect, timezone)?;
                 update.value(Alias::new(&assignment.field), expr);
             }

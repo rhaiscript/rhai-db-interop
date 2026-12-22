@@ -87,7 +87,9 @@ All forms are equivalent and produce the same SQL.
 
 ### Dates and times
 
-Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601 (offset-free means UTC).
+Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601. Fields without a
+timezone return offset-free strings and reject offset-bearing writes. Fields
+with a timezone interpret offset-free inputs using the default offset (UTC by default).
 
 ```js
 @orders where due.year == 2025
@@ -106,7 +108,7 @@ Date columns use `YYYY-MM-DD` strings; timestamps use ISO 8601 (offset-free mean
 | Constructors | `date(str)`, `datetime(str)`, `today()`, `now()` |
 
 - Month and year arithmetic clamps to month end.
-- Set a time zone for offset-free input with `backend.set_default_timezone("America/New_York")`.
+- Set a fixed UTC offset for offset-free input to timezone-aware fields with `backend.set_default_timezone(-300)` (minutes east of UTC; no IANA zone or DST).
 - See the [reference](reference.md) for details.
 
 ## 5. Order, offset, shape

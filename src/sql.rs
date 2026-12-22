@@ -4,8 +4,7 @@
 //! `sea-query` expressions built here. Only registered columns and bound
 //! values appear in generated SQL.
 
-use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
-use chrono_tz::Tz;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use rhai::Dynamic;
 #[cfg(feature = "db-postgres")]
 use sea_query::extension::postgres::PgBinOper;
@@ -321,7 +320,7 @@ pub(crate) fn expression(
     condition: &Condition,
     expected: Option<&ColumnType>,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Expr, String> {
     match condition {
         Condition::Field(name) => Ok(Expr::col(cols.column_ref(name)?)),
@@ -366,7 +365,7 @@ pub(crate) fn expression(
             if dialect == Dialect::Sqlite && is_timestamp_type(ty.as_ref()) {
                 let items = values
                     .iter()
-                    .map(|value| sqlite_timestamp_parameter(value, timezone))
+                    .map(|value| sqlite_timestamp_parameter(value, ty.as_ref(), timezone))
                     .collect::<Result<Vec<_>, _>>()?;
                 return Ok(sqlite_timestamp_key(operand).is_in(items));
             }
@@ -607,18 +606,12 @@ pub(crate) fn expression(
                     return Err(format!("invalid argument count for {function:?}"));
                 };
                 let date_type = field_type(cols, date)?;
+                let date_type = timestamp_argument_type(date, date_type.as_ref(), expected);
                 let subtract = matches!(function, Function::DateSubtract(_));
-                if is_timestamp_type(date_type.as_ref()) {
+                if is_timestamp_type(date_type) {
                     validate_integer(cols, amount)?;
                     return timestamp_add(
-                        cols,
-                        date,
-                        amount,
-                        *unit,
-                        subtract,
-                        date_type.as_ref(),
-                        dialect,
-                        timezone,
+                        cols, date, amount, *unit, subtract, date_type, dialect, timezone,
                     );
                 }
                 if !matches!(field_type(cols, date)?, Some(ColumnType::Date)) {
@@ -729,7 +722,8 @@ pub(crate) fn expression(
                 }
                 let unit = unit.clone_cast::<String>();
                 let date_type = field_type(cols, date)?;
-                let is_datetime = is_timestamp_type(date_type.as_ref());
+                let date_type = timestamp_argument_type(date, date_type.as_ref(), expected);
+                let is_datetime = is_timestamp_type(date_type);
                 let is_date = matches!(date_type, Some(ColumnType::Date));
                 if !is_date && !is_datetime {
                     return Err("date truncation requires a date or timestamp field".into());
@@ -743,7 +737,7 @@ pub(crate) fn expression(
                     "second" if is_datetime => "%Y-%m-%dT%H:%M:%SZ",
                     _ => return Err(format!("unsupported date truncation unit `{unit}`")),
                 };
-                let mut date = expression(cols, date, None, dialect, timezone)?;
+                let mut date = expression(cols, date, date_type, dialect, timezone)?;
                 match dialect {
                     Dialect::Sqlite if is_date => match unit.as_str() {
                         "year" | "month" => Ok(Func::cust(Alias::new("date"))
@@ -1277,6 +1271,32 @@ pub(crate) fn calendar_date_difference(
     .into())
 }
 
+fn timestamp_argument_type<'a>(
+    value: &Condition,
+    own_type: Option<&'a ColumnType>,
+    other_type: Option<&'a ColumnType>,
+) -> Option<&'a ColumnType> {
+    fn is_contextual(value: &Condition) -> bool {
+        match value {
+            Condition::Value(_)
+            | Condition::Function {
+                function: Function::ParseDateTime | Function::CurrentDateTime,
+                ..
+            } => true,
+            Condition::Function {
+                function: Function::DateAdd(_) | Function::DateSubtract(_) | Function::DateTruncate,
+                arguments,
+            } => arguments.first().is_some_and(is_contextual),
+            _ => false,
+        }
+    }
+    if is_contextual(value) && is_timestamp_type(other_type) {
+        other_type.or(own_type)
+    } else {
+        own_type.or(other_type)
+    }
+}
+
 pub(crate) fn calendar_timestamp_difference(
     cols: &dyn Columns,
     left: &Condition,
@@ -1285,10 +1305,16 @@ pub(crate) fn calendar_timestamp_difference(
     left_type: Option<&ColumnType>,
     right_type: Option<&ColumnType>,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Expr, String> {
     let normalize = |value: &Condition, ty: Option<&ColumnType>| -> Result<Expr, String> {
-        let value = expression(cols, value, Some(&ColumnType::DateTime), dialect, timezone)?;
+        let value = expression(
+            cols,
+            value,
+            Some(ty.unwrap_or(&ColumnType::DateTime)),
+            dialect,
+            timezone,
+        )?;
         match dialect {
             Dialect::Sqlite => {
                 let (seconds, fraction) = sqlite_timestamp_components(value);
@@ -1313,6 +1339,8 @@ pub(crate) fn calendar_timestamp_difference(
             Dialect::MySql => Ok(value),
         }
     };
+    let left_type = timestamp_argument_type(left, left_type, right_type);
+    let right_type = timestamp_argument_type(right, right_type, left_type);
     let inputs = SqlQuery::select()
         .expr_as(normalize(left, left_type)?, Alias::new("left_timestamp"))
         .expr_as(normalize(right, right_type)?, Alias::new("right_timestamp"))
@@ -1339,10 +1367,24 @@ pub(crate) fn timestamp_difference(
     left_type: Option<&ColumnType>,
     right_type: Option<&ColumnType>,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Expr, String> {
-    let mut left = expression(cols, left, Some(&ColumnType::DateTime), dialect, timezone)?;
-    let mut right = expression(cols, right, Some(&ColumnType::DateTime), dialect, timezone)?;
+    let left_type = timestamp_argument_type(left, left_type, right_type);
+    let right_type = timestamp_argument_type(right, right_type, left_type);
+    let mut left = expression(
+        cols,
+        left,
+        Some(left_type.unwrap_or(&ColumnType::DateTime)),
+        dialect,
+        timezone,
+    )?;
+    let mut right = expression(
+        cols,
+        right,
+        Some(right_type.unwrap_or(&ColumnType::DateTime)),
+        dialect,
+        timezone,
+    )?;
     let divisor = match unit {
         DateUnit::Day => 86_400,
         DateUnit::Hour => 3_600,
@@ -1422,9 +1464,9 @@ pub(crate) fn timestamp_add(
     subtract: bool,
     date_type: Option<&ColumnType>,
     dialect: Dialect,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Expr, String> {
-    let mut date = expression(cols, date, None, dialect, timezone)?;
+    let mut date = expression(cols, date, date_type, dialect, timezone)?;
     let amount = expression(cols, amount, None, dialect, timezone)?;
     let operation = if subtract { BinOper::Sub } else { BinOper::Add };
     match dialect {
@@ -1519,13 +1561,22 @@ pub(crate) fn is_timestamp_type(ty: Option<&ColumnType>) -> bool {
     )
 }
 
-pub(crate) fn sqlite_timestamp_parameter(value: &Dynamic, timezone: Tz) -> Result<Expr, String> {
+pub(crate) fn sqlite_timestamp_parameter(
+    value: &Dynamic,
+    expected: Option<&ColumnType>,
+    timezone: chrono::FixedOffset,
+) -> Result<Expr, String> {
     if value.is_unit() {
         return Ok(Expr::val(Value::String(None)));
     }
     if !value.is_string() {
         return Err("expected an ISO date/time string".into());
     }
+    let timezone = if matches!(expected, Some(ColumnType::DateTime | ColumnType::Timestamp)) {
+        utc()
+    } else {
+        timezone
+    };
     let (datetime, _) = parse_iso_datetime(&value.clone_cast::<String>(), timezone)?;
     let timestamp = datetime.and_utc();
     let seconds = timestamp.timestamp();
@@ -1545,15 +1596,15 @@ pub(crate) fn sqlite_timestamp_operand(
     cols: &dyn Columns,
     condition: &Condition,
     expected: Option<&ColumnType>,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Expr, String> {
     match condition {
-        Condition::Value(value) => sqlite_timestamp_parameter(value, timezone),
+        Condition::Value(value) => sqlite_timestamp_parameter(value, expected, timezone),
         Condition::Function {
             function: Function::ParseDateTime,
             arguments,
         } => match arguments.as_slice() {
-            [Condition::Value(value)] => sqlite_timestamp_parameter(value, timezone),
+            [Condition::Value(value)] => sqlite_timestamp_parameter(value, expected, timezone),
             _ => Err("datetime requires a captured ISO date/time string".into()),
         },
         _ => Ok(sqlite_timestamp_key(expression(
@@ -1755,7 +1806,7 @@ pub(crate) fn postgres_date_format(format: &str, is_datetime: bool) -> Result<St
 pub(crate) fn sql_value(
     value: &Dynamic,
     expected: Option<&ColumnType>,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Value, String> {
     macro_rules! integer {
         ($ty:ty, $variant:ident) => {{
@@ -1858,7 +1909,7 @@ pub(crate) fn sql_value(
                 return Err("expected an ISO date/time string".into());
             }
             let text = value.clone_cast::<String>();
-            let (datetime, _) = parse_iso_datetime(&text, timezone)?;
+            let (datetime, _) = parse_iso_datetime(&text, utc())?;
             Value::ChronoDateTime(Some(datetime))
         }
         Some(ColumnType::TimestampWithTimeZone) => {
@@ -1997,7 +2048,7 @@ pub(crate) fn is_supported_array(column: &ColumnType) -> bool {
 
 pub(crate) fn parse_iso_datetime(
     value: &str,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<(NaiveDateTime, DateTime<FixedOffset>), String> {
     if let Some((_, fraction)) = value.split_once('.') {
         let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
@@ -2011,19 +2062,11 @@ pub(crate) fn parse_iso_datetime(
         let local = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
             .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f"))
             .map_err(|_| "expected a valid ISO 8601 date/time".to_owned())?;
-        match timezone.from_local_datetime(&local) {
-            LocalResult::Single(datetime) => datetime.naive_utc(),
-            LocalResult::Ambiguous(_, _) => {
-                return Err(format!(
-                    "ambiguous local date/time in timezone `{timezone}`"
-                ));
-            }
-            LocalResult::None => {
-                return Err(format!(
-                    "nonexistent local date/time in timezone `{timezone}`"
-                ));
-            }
-        }
+        local
+            .checked_sub_signed(chrono::Duration::seconds(i64::from(
+                timezone.local_minus_utc(),
+            )))
+            .ok_or("date/time is out of range after applying the UTC offset")?
     };
     if naive_utc.and_utc().timestamp_subsec_nanos() >= 1_000_000_000 {
         return Err("leap-second date/time values are unsupported".into());
@@ -2032,6 +2075,70 @@ pub(crate) fn parse_iso_datetime(
     let utc_with_offset = DateTime::<FixedOffset>::parse_from_rfc3339(&utc_text)
         .map_err(|_| "invalid ISO 8601 date/time".to_owned())?;
     Ok((naive_utc, utc_with_offset))
+}
+
+/// Reject timezone-bearing values on writes to a timezone-free timestamp.
+pub(crate) fn validate_naive_timestamp_write(
+    cols: &dyn Columns,
+    value: &Condition,
+    expected: &ColumnType,
+) -> Result<(), String> {
+    if !matches!(expected, ColumnType::DateTime | ColumnType::Timestamp) {
+        return Ok(());
+    }
+    match value {
+        Condition::Value(value) if value.is_string() => {
+            if DateTime::parse_from_rfc3339(&value.clone_cast::<String>()).is_ok() {
+                return Err("timestamp without time zone cannot accept an offset".into());
+            }
+        }
+        Condition::Field(name) => {
+            if matches!(cols.column_type(name)?, ColumnType::TimestampWithTimeZone) {
+                return Err("timestamp without time zone cannot accept an offset".into());
+            }
+        }
+        Condition::Case {
+            branches,
+            otherwise,
+        } => {
+            for value in branches
+                .iter()
+                .map(|(_, value)| value)
+                .chain(otherwise.as_deref())
+            {
+                validate_naive_timestamp_write(cols, value, expected)?;
+            }
+        }
+        Condition::Function {
+            function: Function::Coalesce | Function::ParseDateTime,
+            arguments,
+        } => {
+            for value in arguments {
+                validate_naive_timestamp_write(cols, value, expected)?;
+            }
+        }
+        Condition::Function {
+            function: Function::DateAdd(_) | Function::DateSubtract(_) | Function::DateTruncate,
+            arguments,
+        } => {
+            if let Some(value) = arguments.first() {
+                validate_naive_timestamp_write(cols, value, expected)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn utc() -> FixedOffset {
+    FixedOffset::east_opt(0).expect("zero is a valid offset")
+}
+
+pub(crate) fn utc_offset(minutes: i32) -> Result<FixedOffset, String> {
+    minutes
+        .checked_mul(60)
+        .and_then(FixedOffset::east_opt)
+        .ok_or_else(|| format!("UTC offset {minutes} minutes must be between -1439 and 1439"))
 }
 
 /// Convert a scalar database value to a detached Rhai value. Nullable values
@@ -2071,7 +2178,7 @@ pub(crate) fn value_to_dynamic(value: Value, name: &str) -> Result<Dynamic, Stri
             .map(|date| Dynamic::from(date.format("%Y-%m-%d").to_string()))
             .unwrap_or(Dynamic::UNIT),
         Value::ChronoDateTime(value) => value
-            .map(|datetime| Dynamic::from(format!("{}Z", datetime.format("%Y-%m-%dT%H:%M:%S%.f"))))
+            .map(|datetime| Dynamic::from(datetime.format("%Y-%m-%dT%H:%M:%S%.f").to_string()))
             .unwrap_or(Dynamic::UNIT),
         Value::ChronoDateTimeWithTimeZone(value) => value
             .map(|datetime| Dynamic::from(datetime.to_rfc3339()))
@@ -2125,16 +2232,11 @@ mod decimal_tests {
     fn big_decimal_parameters_use_big_decimal_values() {
         let decimal = Dynamic::from(rust_decimal::Decimal::new(125, 1));
         assert!(matches!(
-            sql_value(&decimal, Some(&ColumnType::Decimal(None)), chrono_tz::UTC).unwrap(),
+            sql_value(&decimal, Some(&ColumnType::Decimal(None)), utc()).unwrap(),
             Value::BigDecimal(Some(value)) if *value == "12.5".parse::<bigdecimal::BigDecimal>().unwrap()
         ));
         assert!(matches!(
-            sql_value(
-                &Dynamic::UNIT,
-                Some(&ColumnType::Decimal(None)),
-                chrono_tz::UTC
-            )
-            .unwrap(),
+            sql_value(&Dynamic::UNIT, Some(&ColumnType::Decimal(None)), utc()).unwrap(),
             Value::BigDecimal(None)
         ));
     }

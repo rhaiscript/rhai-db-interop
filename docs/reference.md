@@ -111,8 +111,10 @@ array yields false (`in`) or true (`!in`).
 |---|---|
 | Date fields | `YYYY-MM-DD` strings in comparisons, inserts, updates and nullable results |
 | Validation | Invalid dates and timestamps are rejected; `date(v)`/`datetime(v)` validate captured ISO strings |
-| Time zone | Timestamps use UTC. Offset-free input is UTC; explicit offsets are normalised to UTC |
-| Default zone | `backend.set_default_timezone("America/New_York")?` before creating sessions interprets offset-free input in that IANA zone. Ambiguous or nonexistent local times are rejected; explicit offsets win. `today()` and extracted parts stay UTC |
+| Timestamp without time zone | Reads return an offset-free ISO timestamp; offset-free writes preserve the clock time. Offset-bearing writes are rejected |
+| Timestamp with time zone | Reads represent instants with an offset. Offset-free writes use the configured default offset; explicit offsets take precedence |
+| Timestamp comparisons | Offset-free values use the field's semantics. For timezone-free fields, explicit-offset comparison values are converted to UTC before comparison; writes with offsets are rejected |
+| Default offset | `backend.set_default_timezone(-300)?` before creating sessions sets the fixed offset for timezone-aware fields in minutes east of UTC (`-300` is UTC−05:00, `330` is UTC+05:30). Values must be between -1439 and 1439; the default is 0. IANA zones and DST are not supported |
 | Parts | `.year .month .day`; timestamps also `.hour .minute .second`. PostgreSQL offset timestamp parts are extracted in UTC. PostgreSQL execution is not yet verified |
 | Add/subtract | `add_`/`sub_` + `years months days` (timestamps also `hours minutes seconds`), integer operands. Month/year arithmetic clamps at month end |
 | Differences | `diff_days` is the first date minus the second in whole calendar days. `diff_months`/`diff_years` are signed whole units: the earlier value is advanced with month-end clamping and incomplete units are discarded; reversing arguments reverses the sign |
@@ -124,8 +126,8 @@ array yields false (`in`) or true (`!in`).
 
 ## 5. SQLite timestamps
 
-- Timestamp predicates compare ISO text and integer Unix seconds as instants (including fractional
-  seconds), not raw representations. Stored offset-free values are assumed UTC.
+- Timestamp predicates compare ISO text and integer Unix seconds using UTC as a reference
+  for timezone-free values (including fractional seconds), not raw representations.
 - Accepted text: `YYYY-MM-DD[ T]HH:MM[:SS[.fraction]][Z|+/-HH:MM]` within SQLite's date range. Leap
   seconds and Julian-day values are unsupported. Dates outside the range yield NULL.
 - Input finer than nanoseconds is rejected if precision would be lost. Chrono values read back have

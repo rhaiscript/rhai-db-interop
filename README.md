@@ -71,6 +71,11 @@ let name: String = engine.eval("@users[42].name")?;
 
 `db-decimal` and `db-big-decimal` are mutually exclusive. Both enable Rhai's `decimal` feature.
 
+Timezone-free fields use offset-free timestamps and reject offset-bearing writes.
+For timezone-aware fields, offset-free inputs default to UTC. Call
+`backend.set_default_timezone(-300)?` before creating sessions to use a fixed
+offset in minutes east of UTC. IANA time zones and DST are not supported.
+
 ## Development
 
 Grammar: `src/database.ungram`; regenerate `src/database.generated` with

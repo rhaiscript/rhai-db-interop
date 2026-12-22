@@ -143,9 +143,10 @@ handoff with progress and newly agreed decisions after each slice.
   Timestamp formatting also supports `%H`, `%M` and `%S` in UTC.
   PostgreSQL extraction from offset timestamps is explicitly UTC rather than
   using the server session timezone; this SQL has not been executed here.
-  Naive and offset timestamps normalize to UTC. The default IANA timezone for
-  naive input is configurable, with ambiguous and nonexistent local times
-  rejected; explicit offsets take precedence. `@m describe` prints registered
+  Timezone-free timestamps read as offset-free strings and preserve offset-free
+  writes; offset-bearing writes to them are rejected. Timezone-aware timestamps
+  use explicit offsets or a configurable default offset in minutes east of UTC;
+  IANA zones and DST are unsupported. `@m describe` prints registered
   metadata without fetching records. SeaORM provides manual and block
   transactions with explicit per-host sessions; console exit integration,
   DB completion/help, and interactive confirmation are optional Phase 7 work
@@ -335,9 +336,11 @@ is registered.
   normal comparison.
 - Metadata records common field types so adapters can convert ISO 8601 strings
   when comparing with date/time columns. Invalid dates must error.
-- The default timezone must be configurable. For now, if none is explicitly
-  configured, use UTC. Explicit offsets take precedence; ambiguous or
-  nonexistent local times in a configured timezone must error.
+- The default offset is configured as signed minutes east of UTC (-1439 to
+  1439), not an IANA zone, so `chrono-tz` is not a dependency. If none is
+  configured, use UTC. It applies to offset-free input for timezone-aware fields.
+  Explicit timestamp offsets take precedence. Timezone-free fields preserve
+  wall-clock values, return no offset, and reject offset-bearing writes.
 - Month/year arithmetic clamps at month end. Formatting uses a documented
   common subset. Native adapters retain any additional precision, nullability,
   and backend-specific metadata they need.
@@ -748,7 +751,7 @@ REST cases before considering the shared interface settled.
   formatting with `%Y`, `%m`, `%d` and `%%`; timestamps also support `%H`,
   `%M` and `%S` in UTC. `date(value)` and `datetime(value)` validate captured
   ISO strings. Other format directives are unsupported.
-  Configurable IANA timezone parsing rejects DST gaps and folds. Timestamp
+  Default timezone is a configurable fixed UTC offset (no IANA names or DST). Timestamp
   arithmetic, whole-unit differences through days, and truncation use UTC.
   Date month/year differences count signed whole units from the earlier date
   using month-end clamping. Timestamp month/year differences also compare UTC

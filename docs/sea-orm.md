@@ -111,8 +111,11 @@ db::register(&mut engine, guarded)?;
 
 ## 7. Time zones
 
-`backend.set_default_timezone("America/New_York")?` (before creating sessions) interprets
-offset-free timestamps in that zone; default is UTC.
+`backend.set_default_timezone(-300)?` (before creating sessions) interprets
+offset-free inputs to timezone-aware fields at UTC−05:00. The argument is
+minutes east of UTC, from -1439 to 1439; the default is 0. IANA names and DST
+are not supported. Timezone-free fields return offset-free strings, preserve
+offset-free input, and reject offset-bearing writes.
 
 > [!WARNING]
 > Shared PostgreSQL pools can report spurious errors when one backend shuts down while others

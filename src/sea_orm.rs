@@ -18,7 +18,6 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
-use chrono_tz::Tz;
 use rhai::{Dynamic, EvalAltResult, Map};
 use sea_orm::sea_query::{ColumnRef, Expr, ExprTrait, Value};
 use sea_orm::{
@@ -71,13 +70,13 @@ trait RegisteredModel: Send + Sync {
         db: QueryConnection,
         read: Read,
         max_rows: usize,
-        timezone: Tz,
+        timezone: chrono::FixedOffset,
     ) -> Result<Query, String>;
     fn mutation(
         &self,
         db: QueryConnection,
         mutation: Mutation,
-        timezone: Tz,
+        timezone: chrono::FixedOffset,
     ) -> Result<Query, String>;
     // The loader is a `RelationLoader<E>` behind `Any`; a mismatch is an error.
     fn add_relation(&self, name: String, loader: Box<dyn Any>) -> Result<(), String>;
@@ -250,7 +249,7 @@ where
         db: QueryConnection,
         read: Read,
         max_rows: usize,
-        timezone: Tz,
+        timezone: chrono::FixedOffset,
     ) -> Result<Query, String> {
         let dialect = database_dialect(&db)?;
         let (read, loaders, max_related) = match read {
@@ -377,7 +376,7 @@ where
         &self,
         db: QueryConnection,
         mutation: Mutation,
-        timezone: Tz,
+        timezone: chrono::FixedOffset,
     ) -> Result<Query, String> {
         let dialect = database_dialect(&db)?;
         match mutation {
@@ -387,6 +386,11 @@ where
                 for (name, value) in values {
                     let col = column::<E>(&name)?;
                     let ty = col.def().get_column_type().clone();
+                    sql::validate_naive_timestamp_write(
+                        &EntityColumns::<E>(PhantomData),
+                        &Condition::Value(value.clone()),
+                        &ty,
+                    )?;
                     let native = sql_value(&value, Some(&ty), timezone)?;
                     active
                         .try_set(col, native)
@@ -400,6 +404,11 @@ where
                         return Err("invalid number of key components".into());
                     }
                     for (col, value) in columns.iter().copied().zip(key_values) {
+                        sql::validate_naive_timestamp_write(
+                            &EntityColumns::<E>(PhantomData),
+                            &Condition::Value(value.clone()),
+                            col.def().get_column_type(),
+                        )?;
                         let native =
                             sql_value(&value, Some(col.def().get_column_type()), timezone)?;
                         active
@@ -450,6 +459,11 @@ where
                     } else {
                         assignment.value
                     };
+                    sql::validate_naive_timestamp_write(
+                        &EntityColumns::<E>(PhantomData),
+                        &value,
+                        &ty,
+                    )?;
                     let expr = expression::<E>(&value, Some(&ty), dialect, timezone)?;
                     update = update.col_expr(col, expr);
                 }
@@ -615,7 +629,7 @@ pub struct SeaOrmBackend {
     models: HashMap<String, Arc<dyn RegisteredModel>>,
     worker: tokio::sync::mpsc::UnboundedSender<Job>,
     transaction: Mutex<Option<(Arc<DatabaseTransaction>, bool)>>,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 }
 
 impl SeaOrmBackend {
@@ -663,7 +677,7 @@ impl SeaOrmBackend {
             models: HashMap::new(),
             worker: sender,
             transaction: Mutex::new(None),
-            timezone: chrono_tz::UTC,
+            timezone: sql::utc(),
         })
     }
 
@@ -681,14 +695,10 @@ impl SeaOrmBackend {
         }
     }
 
-    /// Set the IANA timezone used to interpret timestamps without an offset.
-    ///
-    /// Explicit offsets take precedence. Ambiguous and nonexistent local
-    /// timestamps are rejected. The default is UTC.
-    pub fn set_default_timezone(&mut self, timezone: &str) -> Result<(), String> {
-        self.timezone = timezone
-            .parse()
-            .map_err(|_| format!("unknown IANA timezone `{timezone}`"))?;
+    /// Set the default fixed offset in minutes east of UTC, from -1439 to 1439.
+    /// Explicit timestamp offsets take precedence; the default is zero.
+    pub fn set_default_timezone(&mut self, offset_minutes: i32) -> Result<(), String> {
+        self.timezone = sql::utc_offset(offset_minutes)?;
         Ok(())
     }
 
@@ -1022,7 +1032,7 @@ fn expression<E: EntityTrait>(
     condition: &Condition,
     expected: Option<&ColumnType>,
     backend: DatabaseBackend,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Expr, String> {
     sql::expression(
         &EntityColumns::<E>(PhantomData),
@@ -1036,7 +1046,7 @@ fn expression<E: EntityTrait>(
 fn sql_value(
     value: &Dynamic,
     expected: Option<&ColumnType>,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Value, String> {
     sql::sql_value(value, expected, timezone)
 }
@@ -1083,8 +1093,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1101,8 +1116,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1122,8 +1142,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1144,8 +1169,13 @@ mod tests {
             }
             let sql = Query::select()
                 .expr(
-                    expression::<Entity>(&condition, None, DatabaseBackend::Sqlite, chrono_tz::UTC)
-                        .unwrap(),
+                    expression::<Entity>(
+                        &condition,
+                        None,
+                        DatabaseBackend::Sqlite,
+                        chrono::FixedOffset::east_opt(0).unwrap(),
+                    )
+                    .unwrap(),
                 )
                 .to_string(SqliteQueryBuilder);
             assert!(sql.len() < 150_000, "{field}");
@@ -1160,8 +1190,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1183,7 +1218,7 @@ mod tests {
                         &condition,
                         expected,
                         DatabaseBackend::Postgres,
-                        chrono_tz::UTC,
+                        chrono::FixedOffset::east_opt(0).unwrap(),
                     )
                     .unwrap(),
                 )
@@ -1210,8 +1245,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1231,8 +1271,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1252,8 +1297,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1276,8 +1326,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert_eq!(
@@ -1300,8 +1355,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert!(sql.contains("IS NULL"));
@@ -1322,8 +1382,13 @@ mod tests {
         };
         let sql = Query::select()
             .expr(
-                expression::<Entity>(&condition, None, DatabaseBackend::Postgres, chrono_tz::UTC)
-                    .unwrap(),
+                expression::<Entity>(
+                    &condition,
+                    None,
+                    DatabaseBackend::Postgres,
+                    chrono::FixedOffset::east_opt(0).unwrap(),
+                )
+                .unwrap(),
             )
             .to_string(PostgresQueryBuilder);
         assert!(sql.contains(r#"timezone('UTC', "numbers"."happened_tz") AS "left_timestamp""#));
@@ -1341,8 +1406,13 @@ mod tests {
             };
             Query::select()
                 .expr(
-                    expression::<Entity>(&condition, None, DatabaseBackend::MySql, chrono_tz::UTC)
-                        .unwrap(),
+                    expression::<Entity>(
+                        &condition,
+                        None,
+                        DatabaseBackend::MySql,
+                        chrono::FixedOffset::east_opt(0).unwrap(),
+                    )
+                    .unwrap(),
                 )
                 .to_string(MysqlQueryBuilder)
         };
@@ -1386,7 +1456,15 @@ mod tests {
         };
         let render = |dialect| {
             Query::select()
-                .expr(expression::<Entity>(&condition, None, dialect, chrono_tz::UTC).unwrap())
+                .expr(
+                    expression::<Entity>(
+                        &condition,
+                        None,
+                        dialect,
+                        chrono::FixedOffset::east_opt(0).unwrap(),
+                    )
+                    .unwrap(),
+                )
                 .to_owned()
         };
         assert_eq!(

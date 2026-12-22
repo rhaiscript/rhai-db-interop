@@ -18,7 +18,6 @@ use chrono::FixedOffset;
 #[cfg(feature = "db-postgres")]
 use chrono::Utc;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
-use chrono_tz::Tz;
 use diesel::connection::{LoadConnection, TransactionManager};
 #[cfg(feature = "db-mysql")]
 use diesel::mysql::{Mysql, MysqlConnection};
@@ -951,7 +950,7 @@ pub struct DieselBackend {
     pool: DieselPool,
     tables: HashMap<String, Arc<DieselTable>>,
     transaction: Mutex<Option<(Conn, bool)>>,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 }
 
 impl DieselBackend {
@@ -961,7 +960,7 @@ impl DieselBackend {
             pool: pool.into(),
             tables: HashMap::new(),
             transaction: Mutex::new(None),
-            timezone: chrono_tz::UTC,
+            timezone: sql::utc(),
         })
     }
 
@@ -978,14 +977,10 @@ impl DieselBackend {
         }
     }
 
-    /// Set the IANA timezone used to interpret timestamps without an offset.
-    ///
-    /// Explicit offsets take precedence. Ambiguous and nonexistent local
-    /// timestamps are rejected. The default is UTC.
-    pub fn set_default_timezone(&mut self, timezone: &str) -> Result<(), String> {
-        self.timezone = timezone
-            .parse()
-            .map_err(|_| format!("unknown IANA timezone `{timezone}`"))?;
+    /// Set the default fixed offset in minutes east of UTC, from -1439 to 1439.
+    /// Explicit timestamp offsets take precedence; the default is zero.
+    pub fn set_default_timezone(&mut self, offset_minutes: i32) -> Result<(), String> {
+        self.timezone = sql::utc_offset(offset_minutes)?;
         Ok(())
     }
 

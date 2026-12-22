@@ -9,9 +9,9 @@ repository = "https://github.com/rhaiscript/rhai-db-interop"
 readme = "README.md"
 
 [features]
-db-sea-orm = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:chrono-tz", "dep:sea-orm", "dep:tokio"]
-db-sqlx = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:chrono-tz", "dep:sqlx", "dep:sea-query-sqlx", "dep:tokio"]
-db-diesel = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:chrono-tz", "dep:diesel", "rust_decimal?/db-diesel-postgres", "rust_decimal?/db-diesel-mysql"]
+db-sea-orm = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:sea-orm", "dep:tokio"]
+db-sqlx = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:sqlx", "dep:sea-query-sqlx", "dep:tokio"]
+db-diesel = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:diesel", "rust_decimal?/db-diesel-postgres", "rust_decimal?/db-diesel-mysql"]
 db-sqlite = ["diesel?/sqlite", "diesel?/r2d2", "sea-orm?/sqlx-sqlite", "sqlx?/sqlite", "sea-query-sqlx?/sqlx-sqlite", "sea-query?/backend-sqlite"]
 db-mysql = ["diesel?/mysql", "diesel?/r2d2", "sea-orm?/sqlx-mysql", "sqlx?/mysql", "sea-query-sqlx?/sqlx-mysql", "sea-query?/backend-mysql"]
 db-postgres = ["diesel?/postgres", "diesel?/r2d2", "sea-orm?/sqlx-postgres", "sqlx?/postgres", "sea-query-sqlx?/sqlx-postgres", "sea-query?/backend-postgres"]
@@ -29,7 +29,6 @@ diesel = { version = "2.4.1", default-features = false, features = ["chrono", "s
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "chrono", "json"], optional = true }
 sea-query-sqlx = { version = "0.9", default-features = false, features = ["with-chrono", "with-json", "postgres-array"], optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["std"], optional = true }
-chrono-tz = { version = "0.10.4", optional = true }
 serde_json = { version = "1", optional = true }
 uuid = { version = "1", default-features = false, optional = true }
 rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }

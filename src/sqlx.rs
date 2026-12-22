@@ -20,7 +20,6 @@ use chrono::{DateTime, FixedOffset};
 #[cfg(feature = "db-postgres")]
 use chrono::{DateTime as PgDateTime, Utc};
 use chrono::{NaiveDate, NaiveDateTime};
-use chrono_tz::Tz;
 use rhai::{EvalAltResult, Map};
 use sea_query::Value;
 use sea_query_sqlx::SqlxValues;
@@ -556,7 +555,7 @@ fn read_query(
     conn: Conn,
     read: Read,
     max_rows: usize,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Query, String> {
     if conn.pool.is_closed() {
         return Err("database connection is closed".into());
@@ -569,7 +568,7 @@ fn mutation_query(
     table: &Arc<SqlxTable>,
     conn: Conn,
     mutation: Mutation,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 ) -> Result<Query, String> {
     if conn.pool.is_closed() {
         return Err("database connection is closed".into());
@@ -589,7 +588,7 @@ pub struct SqlxBackend {
     tables: HashMap<String, Arc<SqlxTable>>,
     worker: tokio::sync::mpsc::UnboundedSender<Job>,
     transaction: Mutex<Option<(SharedTx, bool)>>,
-    timezone: Tz,
+    timezone: chrono::FixedOffset,
 }
 
 impl SqlxBackend {
@@ -637,7 +636,7 @@ impl SqlxBackend {
             tables: HashMap::new(),
             worker: sender,
             transaction: Mutex::new(None),
-            timezone: chrono_tz::UTC,
+            timezone: sql::utc(),
         })
     }
 
@@ -655,14 +654,10 @@ impl SqlxBackend {
         }
     }
 
-    /// Set the IANA timezone used to interpret timestamps without an offset.
-    ///
-    /// Explicit offsets take precedence. Ambiguous and nonexistent local
-    /// timestamps are rejected. The default is UTC.
-    pub fn set_default_timezone(&mut self, timezone: &str) -> Result<(), String> {
-        self.timezone = timezone
-            .parse()
-            .map_err(|_| format!("unknown IANA timezone `{timezone}`"))?;
+    /// Set the default fixed offset in minutes east of UTC, from -1439 to 1439.
+    /// Explicit timestamp offsets take precedence; the default is zero.
+    pub fn set_default_timezone(&mut self, offset_minutes: i32) -> Result<(), String> {
+        self.timezone = sql::utc_offset(offset_minutes)?;
         Ok(())
     }
 
