@@ -1410,3 +1410,39 @@ fn ilike_is_a_case_insensitive_like_operator() {
             if name == "name" && p.clone_cast::<String>() == "a%")));
     }
 }
+
+#[test]
+fn errors_carry_script_positions() {
+    let backend = Arc::new(TestBackend::default());
+    let mut engine = Engine::new();
+    db::register_read_only(&mut engine, backend).unwrap();
+    for script in [
+        "let x = 1;\n  @users[42] do update age = 1",
+        "let x = 1;\n  @nosuchmodel[1]",
+        "let x = 1;\n  @users[1, 2]",
+        "let x = 1;\n  @users where nosuchfield == 1",
+        "let x = 1;\n  @users::all do update nosuchfield = 1",
+    ] {
+        let error = engine.run(script).unwrap_err();
+        assert_eq!(error.position().line(), Some(2), "{script}: {error}");
+    }
+}
+
+#[test]
+fn errors_point_at_the_offending_expression() {
+    let backend = Arc::new(TestBackend::default());
+    let mut engine = Engine::new();
+    db::register(&mut engine, backend).unwrap();
+    for (script, position) in [
+        ("@users::all do update nosuchfield = 1", 23),
+        ("@users where nosuchfield == 1", 14),
+        ("@users::all do update age = 1, age = 2", 32),
+    ] {
+        let error = engine.run(script).unwrap_err();
+        assert_eq!(
+            error.position().position(),
+            Some(position),
+            "{script}: {error}"
+        );
+    }
+}

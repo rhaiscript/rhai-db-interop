@@ -246,7 +246,7 @@ fn sqlite_repl_runs_transaction_workflows_and_cleans_up_on_exit() {
         [
             "30",
             "1",
-            "error: Runtime error: record not found",
+            "error: Runtime error: record not found (line 1, position 2)",
             "31",
             "30"
         ],
