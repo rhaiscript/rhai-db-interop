@@ -477,7 +477,11 @@ pub(super) fn translate(
         {
             match context.eval_expression_tree(&Expression::from(expr)) {
                 Ok(value) => {
-                    nodes.push((path.len(), Resolved::Value(Condition::Value(value), false)));
+                    nodes.push((
+                        path.len(),
+                        Resolved::Value(Condition::Value(value), false),
+                        expr.position(),
+                    ));
                     skip_children_of = Some(path.len());
                     return true;
                 }
@@ -539,7 +543,7 @@ pub(super) fn translate(
                 };
                 match translate_if(context, flow, model) {
                     Ok(case) => {
-                        nodes.push((path.len(), Resolved::Value(case, false)));
+                        nodes.push((path.len(), Resolved::Value(case, false), expr.position()));
                         skip_children_of = Some(path.len());
                         return true;
                     }
@@ -613,7 +617,7 @@ pub(super) fn translate(
                     Some(Token::In | Token::NotIn) => {
                         // Rhai rewrites membership to contains(haystack, needle).
                         // For !in it wraps that call in a separate logical NOT.
-                        nodes.push((path.len(), Resolved::Membership));
+                        nodes.push((path.len(), Resolved::Membership, expr.position()));
                         return true;
                     }
                     Some(Token::EqualsTo) => Operator::Eq,
@@ -639,7 +643,7 @@ pub(super) fn translate(
             }
             Expr::FnCall(call, ..) if !call.is_qualified() => {
                 if call.name == "contains" && call.args.len() == 2 {
-                    nodes.push((path.len(), Resolved::Membership));
+                    nodes.push((path.len(), Resolved::Membership, expr.position()));
                     return true;
                 }
                 match function(&call.name, call.args.len()) {
@@ -661,7 +665,7 @@ pub(super) fn translate(
         };
         match node {
             Ok(node) => {
-                nodes.push((path.len(), node));
+                nodes.push((path.len(), node, expr.position()));
                 true
             }
             Err(err) => {
@@ -677,7 +681,7 @@ pub(super) fn translate(
     // children before rebuilding the preorder sequence into a condition tree.
     let mut arities = vec![0; nodes.len()];
     let mut parents: Vec<usize> = Vec::new();
-    for (index, (depth, _)) in nodes.iter().enumerate() {
+    for (index, (depth, ..)) in nodes.iter().enumerate() {
         while parents
             .last()
             .is_some_and(|parent| nodes[*parent].0 >= *depth)
@@ -689,16 +693,62 @@ pub(super) fn translate(
         }
         parents.push(index);
     }
-    let mut nodes = nodes.into_iter().map(|(_, node)| node).zip(arities);
+    let positions: Vec<Position> = nodes.iter().map(|(.., position)| *position).collect();
+    let mut nodes = Nodes {
+        items: nodes
+            .into_iter()
+            .map(|(_, node, _)| node)
+            .zip(arities)
+            .collect::<Vec<_>>()
+            .into_iter(),
+        positions,
+        index: 0,
+    };
     let condition = build(&mut nodes)?;
-    if nodes.next().is_some() {
-        return Err("invalid database expression tree".into());
+    if nodes.items.len() > 0 {
+        return Err(at(
+            "invalid database expression tree".into(),
+            nodes.next_position(),
+        ));
     }
     Ok(condition.condition)
 }
 
+// Preorder nodes with their script positions, so that errors found while
+// rebuilding the tree point at the expression that caused them.
+struct Nodes {
+    items: std::vec::IntoIter<(Resolved, usize)>,
+    positions: Vec<Position>,
+    index: usize,
+}
+
+impl Nodes {
+    // Position of the node `next` returns, or the last one when exhausted.
+    fn next_position(&self) -> Position {
+        self.positions
+            .get(self.index)
+            .or(self.positions.last())
+            .copied()
+            .unwrap_or(Position::NONE)
+    }
+}
+
+impl Iterator for Nodes {
+    type Item = (Resolved, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.index += 1;
+        self.items.next()
+    }
+}
+
 // Consume one preorder subtree, including its recorded direct children.
-fn build(nodes: &mut impl Iterator<Item = (Resolved, usize)>) -> Result<Built, Box<EvalAltResult>> {
+fn build(nodes: &mut Nodes) -> Result<Built, Box<EvalAltResult>> {
+    let position = nodes.next_position();
+    build_node(nodes).map_err(|error| at(error, position))
+}
+
+fn build_node(nodes: &mut Nodes) -> Result<Built, Box<EvalAltResult>> {
     match nodes.next() {
         Some((Resolved::Value(condition, is_unit_literal), 0)) => Ok(Built {
             condition,
@@ -838,8 +888,13 @@ fn build(nodes: &mut impl Iterator<Item = (Resolved, usize)>) -> Result<Built, B
     }
 }
 
-fn build_chain(
-    nodes: &mut impl Iterator<Item = (Resolved, usize)>,
+fn build_chain(nodes: &mut Nodes, receiver: Condition) -> Result<Condition, Box<EvalAltResult>> {
+    let position = nodes.next_position();
+    build_chain_node(nodes, receiver).map_err(|error| at(error, position))
+}
+
+fn build_chain_node(
+    nodes: &mut Nodes,
     receiver: Condition,
 ) -> Result<Condition, Box<EvalAltResult>> {
     match nodes.next() {

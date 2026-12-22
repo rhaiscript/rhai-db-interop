@@ -1437,6 +1437,7 @@ fn errors_point_at_the_offending_expression() {
         ("@users::all do update nosuchfield = 1", 23),
         ("@users where nosuchfield == 1", 14),
         ("@users::all do update age = 1, age = 2", 32),
+        ("@users where age in [1, ()]", 18),
     ] {
         let error = engine.run(script).unwrap_err();
         assert_eq!(
