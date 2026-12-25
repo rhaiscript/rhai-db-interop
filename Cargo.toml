@@ -1,0 +1,52 @@
+[package]
+name = "rhai-db-interop"
+version = "0.1.0"
+edition = "2021"
+autotests = false
+license = "MIT OR Apache-2.0"
+description = "Database query syntax and backend integration for Rhai"
+repository = "https://github.com/rhaiscript/rhai-db-interop"
+readme = "README.md"
+
+[features]
+db-sea-orm = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:sea-orm", "dep:tokio", "rhai/sync"]
+db-sqlx = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:sqlx", "dep:sea-query-sqlx", "dep:tokio", "rhai/sync"]
+db-diesel = ["dep:sea-query", "dep:serde_json", "dep:chrono", "dep:diesel", "rust_decimal?/db-diesel-postgres", "rust_decimal?/db-diesel-mysql"]
+db-sqlite = ["diesel?/sqlite", "diesel?/r2d2", "sea-orm?/sqlx-sqlite", "sqlx?/sqlite", "sea-query-sqlx?/sqlx-sqlite", "sea-query?/backend-sqlite"]
+db-mysql = ["diesel?/mysql", "diesel?/r2d2", "sea-orm?/sqlx-mysql", "sqlx?/mysql", "sea-query-sqlx?/sqlx-mysql", "sea-query?/backend-mysql"]
+db-postgres = ["diesel?/postgres", "diesel?/r2d2", "sea-orm?/sqlx-postgres", "sqlx?/postgres", "sea-query-sqlx?/sqlx-postgres", "sea-query?/backend-postgres"]
+
+db-uuid = ["dep:uuid", "sea-query?/with-uuid", "sea-orm?/with-uuid", "sea-query-sqlx?/with-uuid", "sqlx?/uuid", "diesel?/uuid"]
+db-decimal = ["dep:rust_decimal", "rhai/decimal", "sea-query?/with-rust_decimal", "sea-orm?/with-rust_decimal", "sea-query-sqlx?/with-rust_decimal", "sqlx?/rust_decimal"]
+db-big-decimal = ["dep:rust_decimal", "dep:bigdecimal", "rhai/decimal", "sea-query?/with-bigdecimal", "sea-orm?/with-bigdecimal", "sea-query-sqlx?/with-bigdecimal", "sqlx?/bigdecimal", "diesel?/numeric"]
+
+[dependencies]
+rhai = { version = "1.25", features = ["serde", "metadata", "internals"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "chrono", "json"], optional = true }
+sea-orm = { version = "2", default-features = false, features = ["runtime-tokio", "with-chrono", "with-json", "postgres-array"], optional = true }
+sea-query = { version = "1", default-features = false, features = ["backend-mysql", "with-chrono", "with-json", "postgres-array", "thread-safe"], optional = true }
+sea-query-sqlx = { version = "0.9", default-features = false, features = ["with-chrono", "with-json", "postgres-array"], optional = true }
+diesel = { version = "2.4.1", default-features = false, features = ["chrono", "serde_json"], optional = true }
+
+tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
+chrono = { version = "0.4.46", default-features = false, features = ["std"], optional = true }
+serde_json = { version = "1", optional = true }
+uuid = { version = "1", default-features = false, optional = true }
+rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }
+bigdecimal = { version = "0.4", default-features = false, optional = true }
+
+[[test]]
+name = "db"
+path = "tests/main.rs"
+
+[[example]]
+name = "repl"
+required-features = ["db-sea-orm", "db-sqlite"]
+
+[dev-dependencies]
+# Test-only: the mock backend records Rhai `Read` values inside a mutex.
+rhai = { version = "1.25", features = ["sync"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+diesel = { version = "2.4.1", default-features = false, features = ["r2d2", "sqlite", "postgres"] }
+sea-orm = { version = "2", default-features = false, features = ["macros", "runtime-tokio", "with-chrono", "with-json", "postgres-array", "sqlx-sqlite", "sqlx-postgres"] }

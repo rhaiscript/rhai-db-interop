@@ -1,0 +1,3326 @@
+diff --git a/src/console.rs b/src/console.rs
+index 1d3f21c..805aee9 100644
+--- a/src/console.rs
++++ b/src/console.rs
+@@ -1,8 +1,10 @@
+-use rhai::Module;
++use rhai::{Engine, Module};
+ 
+ use crate::engine::{self, ModuleBuilder};
+ use crate::{cli, ColorChoice, LogSink, Result};
+ 
++type EngineConfigurer = Box<dyn FnOnce(&mut Engine) -> Result<()> + Send>;
++
+ /// Builder for an embedded Rhai console.
+ ///
+ /// Register modules against your application state, then [`run`](Console::run) the REPL or a
+@@ -13,6 +15,7 @@ where
+ {
+     state: S,
+     builders: Vec<(&'static str, ModuleBuilder<S>)>,
++    engine_configurers: Vec<EngineConfigurer>,
+     intro: Option<String>,
+     color: ColorChoice,
+     logs: Option<LogSink>,
+@@ -27,6 +30,7 @@ where
+         Self {
+             state,
+             builders: Vec::new(),
++            engine_configurers: Vec::new(),
+             intro: None,
+             color: ColorChoice::default(),
+             logs: None,
+@@ -65,6 +69,15 @@ where
+         self
+     }
+ 
++    /// Configure the Rhai engine before running a script or the REPL.
++    pub fn configure_engine<F>(mut self, configure: F) -> Self
++    where
++        F: FnOnce(&mut Engine) -> Result<()> + Send + 'static,
++    {
++        self.engine_configurers.push(Box::new(configure));
++        self
++    }
++
+     /// Dispatch on `std::env::args()`: no arguments starts the REPL, otherwise the first
+     /// argument is run as a script path and the rest are passed to it as `args`.
+     pub fn run(self) -> Result<()> {
+@@ -74,8 +87,11 @@ where
+ 
+     /// Like [`run`](Console::run), but with explicit arguments (the program name is not included).
+     pub fn run_with_args(self, args: Vec<String>) -> Result<()> {
+-        let (engine, help, completions) =
++        let (mut engine, help, completions) =
+             engine::build(self.state, self.builders, self.intro.as_deref(), self.color);
++        for configure in self.engine_configurers {
++            configure(&mut engine)?;
++        }
+         cli::dispatch(
+             &engine,
+             self.intro.as_deref(),
+diff --git a/src/db/console.rs b/src/db/console.rs
+new file mode 100644
+index 0000000..71a3a91
+--- /dev/null
++++ b/src/db/console.rs
+@@ -0,0 +1,33 @@
++use std::sync::Arc;
++
++use super::{Backend, DEFAULT_ARRAY_LIMIT};
++use crate::Console;
++
++impl<S> Console<S>
++where
++    S: Clone + Send + Sync + 'static,
++{
++    /// Register a database backend with the default filtered-result limit.
++    ///
++    /// Syntax is installed on the engine when the console starts.
++    pub fn with_db(self, backend: Arc<dyn Backend>) -> Self {
++        self.with_db_limit(backend, DEFAULT_ARRAY_LIMIT)
++    }
++
++    /// Register a database backend with a filtered-result array limit.
++    ///
++    /// A read that exceeds this limit returns an error instead of truncating.
++    pub fn with_db_limit(self, backend: Arc<dyn Backend>, array_limit: usize) -> Self {
++        self.configure_engine(move |engine| {
++            super::register_with_limit(engine, backend, array_limit)
++                .map_err(|error| crate::Error::DatabaseSyntax(error.to_string()))
++        })
++    }
++
++    /// Register a database backend for keyed and filtered reads.
++    ///
++    /// This is equivalent to [`Console::with_db`].
++    pub fn database(self, backend: Arc<dyn Backend>) -> Self {
++        self.with_db(backend)
++    }
++}
+diff --git a/src/error.rs b/src/error.rs
+index 5334326..805c094 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -14,6 +14,11 @@ pub enum Error {
+     /// A script failed to run.
+     #[error("script: {0}")]
+     Script(String),
++
++    /// Database syntax registration failed.
++    #[cfg(feature = "db")]
++    #[error("database syntax: {0}")]
++    DatabaseSyntax(String),
+ }
+ 
+ /// Convenience alias for a `Result` whose error is [`enum@Error`].
+diff --git a/src/lib.rs b/src/lib.rs
+index 0f635c1..a62400e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,6 +23,9 @@
+ mod cli;
+ mod color;
+ mod console;
++/// Backend-neutral database query syntax.
++#[cfg(feature = "db")]
++pub mod db;
+ mod directives;
+ mod engine;
+ mod error;
+diff --git a/tests/db/cross_backend.rs b/tests/db/cross_backend.rs
+new file mode 100644
+index 0000000..65854c4
+--- /dev/null
++++ b/tests/db/cross_backend.rs
+@@ -0,0 +1,1050 @@
++use std::io::Write;
++use std::sync::{Arc, Barrier};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use rhai_console::db::{self, sea_orm::SeaOrmBackend};
++use rhai_console::rhai::{Array, Dynamic, Engine, Map};
++use sea_orm::{
++    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, EntityTrait,
++    QueryOrder, Statement,
++};
++
++mod users {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "users")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub name: String,
++        pub age: i32,
++        pub active: bool,
++        pub email: Option<String>,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod numbers {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "numbers")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub amount: Option<f64>,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod orders {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "orders")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub account: String,
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub status: String,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod blobs {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "blobs")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub payload: Option<Vec<u8>>,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++async fn populate(db: &DatabaseConnection, float_type: &str, binary_type: &str) {
++    for sql in [
++        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER NOT NULL CHECK (age >= 0), active BOOLEAN NOT NULL, email TEXT DEFAULT 'default@example.test')".to_owned(),
++        "INSERT INTO users VALUES (42, 'Ann', 30, TRUE, NULL), (43, 'Bea', 18, TRUE, 'bea@example.test'), (44, 'Cal', 12, FALSE, NULL), (45, 'A%_!', 20, TRUE, NULL)".to_owned(),
++        "CREATE TABLE orders (account TEXT NOT NULL, id INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (account, id))".to_owned(),
++        "INSERT INTO orders VALUES ('acme', 1, 'ready'), ('acme', 2, 'pending'), ('beta', 1, 'ready')".to_owned(),
++        format!("CREATE TABLE numbers (id INTEGER PRIMARY KEY, amount {float_type})"),
++        "INSERT INTO numbers VALUES (1, 2.45), (2, -2.45), (3, 0), (4, NULL)".to_owned(),
++        format!("CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload {binary_type})"),
++    ] {
++        db.execute_unprepared(&sql).await.unwrap();
++    }
++}
++
++fn exercise_write_state(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let mut engine = Engine::new();
++    db::register(&mut engine, Arc::new(backend)).unwrap();
++    let snapshot = || {
++        runtime
++            .block_on(
++                users::Entity::find()
++                    .order_by_asc(users::Column::Id)
++                    .all(db),
++            )
++            .unwrap()
++    };
++    let original = snapshot();
++    runtime
++        .block_on(db.execute_unprepared(
++            "INSERT INTO users VALUES (60, 'Alpha', 10, TRUE, NULL), \
++             (61, 'Beta', 20, FALSE, 'beta@example.test'), \
++             (62, 'Gamma', 30, TRUE, NULL)",
++        ))
++        .unwrap();
++    let mut expected = snapshot();
++    for (script, message) in [
++        (
++            "@users where id >= 60 do update age = age - 15",
++            Some("CHECK"),
++        ),
++        (
++            "@users[60] do insert name = \"duplicate\", age = 1, active = true",
++            None,
++        ),
++        (
++            "@users where id >= 60 do update => #{ age: 99, missing: 1 }",
++            Some("missing"),
++        ),
++        ("@users where id >= 60 do update => #{}", Some("assignment")),
++        ("@users where id >= 60 do delete limit 1", None),
++    ] {
++        let error = engine.run(script).unwrap_err().to_string();
++        if let Some(message) = message {
++            assert!(
++                error.to_uppercase().contains(&message.to_uppercase()),
++                "{script}: {error}"
++            );
++        }
++        assert_eq!(snapshot(), expected, "{script}");
++    }
++
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where id >= 60 && active do update age += 2, name = name + \"!\"")
++            .unwrap(),
++        2
++    );
++    for row in &mut expected {
++        if row.id >= 60 && row.active {
++            row.age += 2;
++            row.name.push('!');
++        }
++    }
++    assert_eq!(snapshot(), expected);
++
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where id >= 60 && email == () && age > 15 do delete")
++            .unwrap(),
++        1
++    );
++    expected.retain(|row| row.id != 62);
++    assert_eq!(snapshot(), expected);
++
++    for script in [
++        "@users where id == 999 do update age = 99",
++        "@users where id == 999 do delete",
++        "@users where id in [] do update age = 99",
++        "@users where id in [] do delete",
++    ] {
++        assert_eq!(engine.eval::<i64>(script).unwrap(), 0, "{script}");
++        assert_eq!(snapshot(), expected, "{script}");
++    }
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where id >= 60 do delete")
++            .unwrap(),
++        2
++    );
++    assert_eq!(snapshot(), original);
++}
++
++fn exercise_mutation_guard(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let guarded = db::guard_mutations(
++        Arc::new(backend),
++        |_, _| Err("database is read-only".into()),
++    );
++    let mut engine = Engine::new();
++    db::register(&mut engine, guarded).unwrap();
++    let snapshot = || {
++        runtime
++            .block_on(
++                users::Entity::find()
++                    .order_by_asc(users::Column::Id)
++                    .all(db),
++            )
++            .unwrap()
++    };
++    let original = snapshot();
++    assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann");
++    for script in [
++        "@users[50] do insert name = \"Eve\", age = 20, active = true",
++        "@users[42] do update age = 99",
++        "@users where active do delete",
++        "@users::all do delete",
++    ] {
++        let error = engine.run(script).unwrap_err().to_string();
++        assert!(error.contains("database is read-only"), "{script}: {error}");
++        assert_eq!(snapshot(), original, "{script}");
++    }
++}
++
++fn exercise_read_state(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
++    runtime
++        .block_on(db.execute_unprepared(
++            "INSERT INTO users VALUES (60, 'O''Reilly', 18, TRUE, NULL), \
++             (61, 'Another', 18, FALSE, 'other@example.test')",
++        ))
++        .unwrap();
++    let rows = runtime
++        .block_on(
++            users::Entity::find()
++                .order_by_asc(users::Column::Id)
++                .all(db),
++        )
++        .unwrap();
++    let expected = |predicate: &dyn Fn(&users::Model) -> bool| {
++        rows.iter()
++            .filter(|row| predicate(row))
++            .map(|row| i64::from(row.id))
++            .collect::<Vec<_>>()
++    };
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let mut engine = Engine::new();
++    db::register(&mut engine, Arc::new(backend)).unwrap();
++    let ids = |script: &str| {
++        engine
++            .eval::<Array>(script)
++            .unwrap()
++            .into_iter()
++            .map(|row| row.cast::<Map>()["id"].as_int().unwrap())
++            .collect::<Vec<_>>()
++    };
++
++    for (script, expected) in [
++        (
++            "@users where email == () || age < 20 order id",
++            expected(&|row| row.email.is_none() || row.age < 20),
++        ),
++        (
++            "@users where age >= 18 && age <= 20 || id == 44 order id",
++            expected(&|row| (18..=20).contains(&row.age) || row.id == 44),
++        ),
++        (
++            "@users where !(age < 20 || active == false) order id",
++            expected(&|row| row.age >= 20 && row.active),
++        ),
++        (
++            "@users where email != \"bea@example.test\" order id",
++            expected(&|row| {
++                row.email
++                    .as_deref()
++                    .is_some_and(|email| email != "bea@example.test")
++            }),
++        ),
++        (
++            "@users where age in [18, 30, 30] order id",
++            expected(&|row| [18, 30].contains(&row.age)),
++        ),
++        (
++            "let needle = \"O'Reilly\"; @users where name == needle order id",
++            expected(&|row| row.name == "O'Reilly"),
++        ),
++        (
++            "let needle = \"' OR 1=1 --\"; @users where name == needle order id",
++            Vec::new(),
++        ),
++    ] {
++        assert_eq!(ids(script), expected, "{script}");
++    }
++
++    assert_eq!(
++        ids("@users where age == 18 order age offset 1 limit 2"),
++        [60, 61]
++    );
++    assert!(ids("@users::all order age limit 0").is_empty());
++    assert!(ids("@users::all order age tail 0").is_empty());
++    assert!(ids("@users::all order age offset 99").is_empty());
++    assert!(engine
++        .eval::<Dynamic>("@users where id == 999 first")
++        .unwrap()
++        .is_unit());
++    assert!(!engine
++        .eval::<bool>("@users where id == 999 exists")
++        .unwrap());
++}
++
++fn exercise_script_state(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
++    let snapshot = || {
++        runtime
++            .block_on(
++                users::Entity::find()
++                    .order_by_asc(users::Column::Id)
++                    .all(db),
++            )
++            .unwrap()
++    };
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let backend = Arc::new(backend);
++    let mut expected = snapshot();
++    let mut script = tempfile::Builder::new().suffix(".rhai").tempfile().unwrap();
++    writeln!(script, "@users[42] do update age += 2;").unwrap();
++    writeln!(script, "@users where id == 44 do delete;").unwrap();
++    rhai_console::Console::new(())
++        .with_db(backend)
++        .run_with_args(vec![script.path().to_string_lossy().into_owned()])
++        .unwrap();
++    expected.iter_mut().find(|row| row.id == 42).unwrap().age += 2;
++    expected.retain(|row| row.id != 44);
++    assert_eq!(snapshot(), expected);
++}
++
++fn exercise_post_insert_failure(
++    runtime: &tokio::runtime::Runtime,
++    db: &DatabaseConnection,
++    postgres: bool,
++) {
++    let sql = if postgres {
++        "CREATE FUNCTION move_inserted_user() RETURNS trigger LANGUAGE plpgsql AS $$ \
++         BEGIN UPDATE users SET id = NEW.id + 100 WHERE id = NEW.id; RETURN NULL; END $$; \
++         CREATE TRIGGER move_inserted_user AFTER INSERT ON users \
++         FOR EACH ROW EXECUTE FUNCTION move_inserted_user()"
++    } else {
++        "CREATE TRIGGER move_inserted_user AFTER INSERT ON users BEGIN \
++         UPDATE users SET id = NEW.id + 100 WHERE id = NEW.id; END"
++    };
++    runtime.block_on(db.execute_unprepared(sql)).unwrap();
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let mut engine = Engine::new();
++    db::register(&mut engine, Arc::new(backend)).unwrap();
++
++    let error = engine
++        .run("@users[70] do insert name = \"inserted\", age = 20, active = true")
++        .unwrap_err()
++        .to_string();
++    assert!(
++        error.contains("inserted record could not be read"),
++        "{error}"
++    );
++    let inserted = runtime
++        .block_on(users::Entity::find_by_id(170).one(db))
++        .unwrap()
++        .expect("the insert committed despite the reported read error");
++    assert_eq!(inserted.name, "inserted");
++    assert!(runtime
++        .block_on(users::Entity::find_by_id(70).one(db))
++        .unwrap()
++        .is_none());
++}
++
++fn exercise_foreign_key_failure(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
++    runtime
++        .block_on(db.execute_unprepared(
++            "CREATE TABLE user_refs (user_id INTEGER NOT NULL REFERENCES users(id))",
++        ))
++        .unwrap();
++    runtime
++        .block_on(db.execute_unprepared("INSERT INTO user_refs VALUES (43)"))
++        .unwrap();
++    let snapshot = || {
++        runtime
++            .block_on(
++                users::Entity::find()
++                    .order_by_asc(users::Column::Id)
++                    .all(db),
++            )
++            .unwrap()
++    };
++    let original = snapshot();
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let mut engine = Engine::new();
++    db::register(&mut engine, Arc::new(backend)).unwrap();
++    let error = engine
++        .run("@users where id == 42 || id == 43 do delete")
++        .unwrap_err()
++        .to_string();
++    assert!(error.to_lowercase().contains("foreign key"), "{error}");
++    assert_eq!(snapshot(), original);
++}
++
++fn exercise_concurrent_updates(runtime: &tokio::runtime::Runtime, db: &DatabaseConnection) {
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let backend = Arc::new(backend);
++    let barrier = Arc::new(Barrier::new(8));
++    std::thread::scope(|scope| {
++        for _ in 0..4 {
++            let backend = backend.clone();
++            let barrier = barrier.clone();
++            scope.spawn(move || {
++                let mut engine = Engine::new();
++                db::register(&mut engine, backend).unwrap();
++                barrier.wait();
++                for _ in 0..10 {
++                    assert_eq!(
++                        engine.eval::<i64>("@users[42] do update age += 1").unwrap(),
++                        1
++                    );
++                }
++            });
++        }
++        for _ in 0..4 {
++            let db = db.clone();
++            let barrier = barrier.clone();
++            scope.spawn(move || {
++                barrier.wait();
++                for _ in 0..10 {
++                    let result = runtime
++                        .block_on(
++                            db.execute_unprepared("UPDATE users SET age = age + 1 WHERE id = 42"),
++                        )
++                        .unwrap();
++                    assert_eq!(result.rows_affected(), 1);
++                }
++            });
++        }
++    });
++    let row = runtime
++        .block_on(users::Entity::find_by_id(42).one(db))
++        .unwrap()
++        .unwrap();
++    assert_eq!(row.age, 110);
++}
++
++fn exercise(db: DatabaseConnection, postgres: bool) {
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    backend.register::<numbers::Entity>("numbers").unwrap();
++    backend.register::<orders::Entity>("orders").unwrap();
++    backend.register::<blobs::Entity>("blobs").unwrap();
++    let backend = Arc::new(backend);
++    let mut engine = Engine::new();
++    db::register(&mut engine, backend.clone()).unwrap();
++
++    assert_eq!(
++        engine
++            .eval::<String>("@orders[\"acme\", 1].status")
++            .unwrap(),
++        "ready"
++    );
++    for script in [
++        "@users[2147483648]",
++        "@users[\"42\"]",
++        "@users[()]",
++        "@orders[\"acme\"]",
++        "@orders[\"acme\", 999]",
++    ] {
++        assert!(engine.eval::<Dynamic>(script).is_err(), "{script}");
++    }
++    let ids = |script: &str| {
++        engine
++            .eval::<Array>(script)
++            .unwrap()
++            .into_iter()
++            .map(|row| row.cast::<Map>()["id"].as_int().unwrap())
++            .collect::<Vec<_>>()
++    };
++    assert_eq!(ids("@users::all order age offset 1 limit 2"), [43, 45]);
++    assert_eq!(ids("@users::all order age tail 2"), [45, 42]);
++    assert_eq!(
++        engine.eval::<i64>("@users::all order age last.id").unwrap(),
++        42
++    );
++    assert!(engine
++        .eval::<bool>("@users where age == 18 exists")
++        .unwrap());
++    assert!(!engine
++        .eval::<bool>("@users where age == 99 exists")
++        .unwrap());
++    let mut limited = Engine::new();
++    db::register_with_limit(&mut limited, backend, 2).unwrap();
++    assert_eq!(
++        limited
++            .eval::<Array>("@users where age < 20")
++            .unwrap()
++            .len(),
++        2
++    );
++    assert!(limited
++        .eval::<Dynamic>("@users where active")
++        .unwrap_err()
++        .to_string()
++        .contains("array limit"));
++    assert!(limited.eval::<Dynamic>("@users::all limit 3").is_err());
++
++    let rows = || {
++        engine
++            .eval::<Array>("@users::all order id")
++            .unwrap()
++            .into_iter()
++            .map(|row| {
++                let row = row.cast::<Map>();
++                (
++                    row["id"].as_int().unwrap(),
++                    row["name"].clone_cast::<String>(),
++                    row["age"].as_int().unwrap(),
++                    row["active"].as_bool().unwrap(),
++                    row["email"].clone().try_cast::<String>(),
++                )
++            })
++            .collect::<Vec<_>>()
++    };
++    let original = rows();
++    for script in [
++        "@users where true do update age = 99",
++        "@users where (true) do delete",
++        "@users where active order age do delete",
++        "@users[42] do update age = 99, missing = 1",
++        "@users[42] do update age = 99, id = 100",
++        "@users[42] do update age = 99, age = 98",
++        "@users[42] do update age = 99, active = 1",
++        "@users[42] do update name = \"bad\", age = 2147483648",
++        "@users[42] do update name = \"bad\", age = -1",
++        "@users[42] do update name = \"bad\", age = ()",
++        "@users::all do update age = age - 15",
++        "@users[()] do update age = 99",
++        "@users[()] do delete",
++        "@users[50] do insert id = 51, name = \"bad\", age = 20, active = true",
++        "@users[50] do insert => #{ id: 50, name: \"bad\", age: 20, active: true }",
++    ] {
++        assert!(engine.run(script).is_err(), "{script}");
++        assert_eq!(rows(), original, "{script}");
++    }
++    assert_eq!(
++        engine.eval::<i64>("@users[42] do update age = 30").unwrap(),
++        1
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@users[999] do update age = 30")
++            .unwrap(),
++        0
++    );
++    assert_eq!(rows(), original);
++    let error = engine
++        .run("@blobs[1] do insert => #{}")
++        .unwrap_err()
++        .to_string();
++    assert!(error.contains("unsupported"), "{error}");
++    assert_eq!(engine.eval::<i64>("@blobs::all count").unwrap(), 0);
++
++    for (script, expected) in [
++        ("@users where active count", 3),
++        ("@users where age in [12, 30] count", 2),
++        ("@users where age !in [12, 30] count", 2),
++        ("@users where age in [] count", 0),
++        ("@users where age !in [] count", 4),
++        ("@users where email == () count", 3),
++        ("@users where email != () count", 1),
++        ("let n = (); @users where email == n count", 0),
++        ("@users where age + 2 > 30 count", 1),
++        ("@users where age / 2 == 9 count", 1),
++        ("@users where age / 2.0 == 9.0 count", 1),
++        ("@users where age % 5 == 2 count", 1),
++        ("@users where name.starts_with(\"A\") count", 2),
++        ("@users where name.ends_with(\"a\") count", 1),
++        ("@users where name.contains(\"%_!\") count", 1),
++        ("@users where name like \"A%\" count", 2),
++        ("@users where name.trim == \"Ann\" count", 1),
++        ("@users where name.substring(1, 2) == \"An\" count", 1),
++        (
++            "let n = 2; @users where substring(name, 1, n) == \"An\" count",
++            1,
++        ),
++        ("@users where name.substring(age) == \"\" count", 4),
++        (
++            "@users where name.replace(\"A\", \"B\") == \"Bnn\" count",
++            1,
++        ),
++        ("@users where name + \"!\" == \"Ann!\" count", 1),
++        ("@users where email.concat(\"!\") == () count", 3),
++        ("@users where lower(name) == \"ann\" count", 1),
++        ("@users where name.len == 3 count", 3),
++        ("@numbers where amount.round(1) == 2.5 count", 1),
++        ("@numbers where amount.round(id) == 2.5 count", 1),
++        ("let n = (); @numbers where amount.round(n) == () count", 4),
++        ("@numbers where amount.abs == 2.45 count", 2),
++        ("@numbers where sign(amount) == -1 count", 1),
++        ("@numbers where (amount ?? 0.0).abs == 0.0 count", 2),
++    ] {
++        assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
++    }
++    for script in [
++        "@users where age in [12, ()]",
++        "@users where age like \"1%\"",
++        "@users where name.contains(42)",
++        "@numbers where amount.round(1.5) == 2.5",
++    ] {
++        assert!(engine.run(script).is_err(), "{script}");
++    }
++
++    let expected = if postgres { 3 } else { 1 };
++    assert_eq!(
++        engine
++            .eval::<i64>("@numbers where amount.round(-1) == 0.0 count")
++            .unwrap(),
++        expected
++    );
++    if postgres {
++        for (script, expected) in [
++            ("@numbers where amount.floor == -3.0 count", 1),
++            ("@numbers where amount.ceil == -2.0 count", 1),
++            ("@numbers where amount.ceiling == 3.0 count", 1),
++        ] {
++            assert_eq!(engine.eval::<i64>(script).unwrap(), expected, "{script}");
++        }
++    }
++
++    let row = engine
++        .eval::<Map>("@users where active order age desc first")
++        .unwrap();
++    assert_eq!(row["id"].as_int().unwrap(), 42);
++    let inserted = engine
++        .eval::<Map>("@users[50] do insert name = \"Eve\", age = 20, active = true")
++        .unwrap();
++    assert_eq!(inserted["name"].clone_cast::<String>(), "Eve");
++    assert_eq!(
++        inserted["email"].clone_cast::<String>(),
++        "default@example.test"
++    );
++    let inserted = engine
++        .eval::<Map>(
++            "@users[51] do insert name = \"O'Reilly %_!\", age = 21, active = false, email = ()",
++        )
++        .unwrap();
++    assert!(inserted["email"].is_unit());
++    assert_eq!(
++        engine.eval::<String>("@users[51].name").unwrap(),
++        "O'Reilly %_!"
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where name == \"O'Reilly %_!\" count")
++            .unwrap(),
++        1
++    );
++    assert_eq!(engine.eval::<i64>("@users[51] do delete").unwrap(), 1);
++    let inserted = engine
++        .eval::<Map>("@orders[\"beta\", 2] do insert status = \"new\"")
++        .unwrap();
++    assert_eq!(inserted["status"].clone_cast::<String>(), "new");
++    assert_eq!(
++        engine
++            .eval::<i64>("@orders[\"beta\", 2] do update status = \"done\"")
++            .unwrap(),
++        1
++    );
++    assert_eq!(
++        engine
++            .eval::<String>("@orders[\"beta\", 2].status")
++            .unwrap(),
++        "done"
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@orders[\"beta\", 2] do delete")
++            .unwrap(),
++        1
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@users[42] do update age += 2, name += \"!\"")
++            .unwrap(),
++        1
++    );
++    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 32);
++    assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann!");
++    assert!(engine
++        .run("@users[42] do update name = \"bad\", age += \"wrong\"")
++        .is_err());
++    assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann!");
++    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 32);
++    for script in [
++        "@users[42] do insert name = \"duplicate\", age = 1, active = true",
++        "@users[42] do update name = \"bad\", age = age / 0",
++    ] {
++        assert!(engine.run(script).is_err(), "{script}");
++        assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann!");
++        assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 32);
++    }
++    for (script, expected) in [
++        ("@users[42] do update age -= 5", 27),
++        ("@users[42] do update age *= 2", 54),
++        ("@users[42] do update age /= 4", 13),
++        ("@users[42] do update age %= 5", 3),
++    ] {
++        assert_eq!(engine.eval::<i64>(script).unwrap(), 1);
++        assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), expected);
++    }
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where active do update age += 1")
++            .unwrap(),
++        4
++    );
++    if postgres {
++        assert!(engine
++            .run("@users where name.substring(2147483648) == \"\"")
++            .is_err());
++    }
++    assert_eq!(engine.eval::<i64>("@users[50] do delete").unwrap(), 1);
++    assert!(engine.eval::<Dynamic>("@users[50]").is_err());
++
++    engine
++        .run("@numbers[2] do update amount = round(abs(amount), 1)")
++        .unwrap();
++    assert_eq!(engine.eval::<f64>("@numbers[2].amount").unwrap(), 2.5);
++    let result = engine.run("@numbers[1] do update amount = amount / 0");
++    if postgres {
++        assert!(result.is_err());
++        assert_eq!(engine.eval::<f64>("@numbers[1].amount").unwrap(), 2.45);
++    } else {
++        result.unwrap();
++        assert!(engine
++            .eval::<Dynamic>("@numbers[1].amount")
++            .unwrap()
++            .is_unit());
++    }
++}
++
++fn with_sqlite(test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection)) {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let db = runtime
++        .block_on(Database::connect("sqlite::memory:"))
++        .unwrap();
++    runtime.block_on(populate(&db, "REAL", "BLOB"));
++    test(&runtime, db);
++}
++
++fn with_postgres(test: impl FnOnce(&tokio::runtime::Runtime, DatabaseConnection)) {
++    let url = std::env::var("RHAI_TEST_POSTGRES_URL")
++        .expect("set RHAI_TEST_POSTGRES_URL to a dedicated test database");
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let admin = runtime.block_on(Database::connect(&url)).unwrap();
++    let schema = format!(
++        "rhai_console_test_{}_{}",
++        std::process::id(),
++        SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos()
++    );
++    runtime
++        .block_on(admin.execute_unprepared(&format!("CREATE SCHEMA {schema}")))
++        .unwrap();
++    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        let mut options = ConnectOptions::new(url);
++        options.set_schema_search_path(&schema);
++        let db = runtime.block_on(Database::connect(options)).unwrap();
++        runtime.block_on(populate(&db, "DOUBLE PRECISION", "BYTEA"));
++        test(&runtime, db);
++    }));
++    runtime
++        .block_on(admin.execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE")))
++        .unwrap();
++    if let Err(panic) = result {
++        std::panic::resume_unwind(panic);
++    }
++}
++
++#[test]
++fn sqlite_cross_backend_contract() {
++    with_sqlite(|_, db| exercise(db, false));
++}
++
++#[test]
++fn sqlite_write_state() {
++    with_sqlite(|runtime, db| exercise_write_state(runtime, &db));
++}
++
++#[test]
++fn sqlite_mutation_guard() {
++    with_sqlite(|runtime, db| exercise_mutation_guard(runtime, &db));
++}
++
++#[test]
++fn sqlite_read_state() {
++    with_sqlite(|runtime, db| exercise_read_state(runtime, &db));
++}
++
++#[test]
++fn sqlite_script_state() {
++    with_sqlite(|runtime, db| exercise_script_state(runtime, &db));
++}
++
++#[test]
++fn sqlite_insert_post_write_failure() {
++    with_sqlite(|runtime, db| exercise_post_insert_failure(runtime, &db, false));
++}
++
++#[test]
++fn sqlite_foreign_key_failure() {
++    with_sqlite(|runtime, db| exercise_foreign_key_failure(runtime, &db));
++}
++
++#[test]
++fn sqlite_concurrent_updates() {
++    with_sqlite(|runtime, db| exercise_concurrent_updates(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_cross_backend_contract() {
++    with_postgres(|_, db| exercise(db, true));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_write_state() {
++    with_postgres(|runtime, db| exercise_write_state(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_mutation_guard() {
++    with_postgres(|runtime, db| exercise_mutation_guard(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_read_state() {
++    with_postgres(|runtime, db| exercise_read_state(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_script_state() {
++    with_postgres(|runtime, db| exercise_script_state(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_insert_post_write_failure() {
++    with_postgres(|runtime, db| exercise_post_insert_failure(runtime, &db, true));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_foreign_key_failure() {
++    with_postgres(|runtime, db| exercise_foreign_key_failure(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_concurrent_updates() {
++    with_postgres(|runtime, db| exercise_concurrent_updates(runtime, &db));
++}
++
++#[test]
++#[ignore = "requires RHAI_TEST_POSTGRES_URL pointing to a dedicated test database"]
++fn postgres_script_failure_state() {
++    if let Ok(schema) = std::env::var("RHAI_TEST_SCRIPT_CHILD_SCHEMA") {
++        let url = std::env::var("RHAI_TEST_POSTGRES_URL").unwrap();
++        let path = std::env::var("RHAI_TEST_SCRIPT_CHILD_PATH").unwrap();
++        let runtime = tokio::runtime::Builder::new_multi_thread()
++            .enable_all()
++            .build()
++            .unwrap();
++        let mut options = ConnectOptions::new(url);
++        options.set_schema_search_path(schema);
++        let db = runtime.block_on(Database::connect(options)).unwrap();
++        let mut backend = SeaOrmBackend::new(db).unwrap();
++        backend.register::<users::Entity>("users").unwrap();
++        rhai_console::Console::new(())
++            .with_db(Arc::new(backend))
++            .run_with_args(vec![path])
++            .unwrap();
++        panic!("script with a constraint violation unexpectedly succeeded");
++    }
++
++    with_postgres(|runtime, db| {
++        let mut expected = runtime
++            .block_on(
++                users::Entity::find()
++                    .order_by_asc(users::Column::Id)
++                    .all(&db),
++            )
++            .unwrap();
++        let schema: String = runtime
++            .block_on(db.query_one_raw(Statement::from_string(
++                DatabaseBackend::Postgres,
++                "SELECT current_schema() AS name",
++            )))
++            .unwrap()
++            .unwrap()
++            .try_get("", "name")
++            .unwrap();
++        let mut script = tempfile::Builder::new().suffix(".rhai").tempfile().unwrap();
++        writeln!(script, "@users[42] do update age += 1;").unwrap();
++        writeln!(script, "@users[43] do update age = -1;").unwrap();
++        let output = std::process::Command::new(std::env::current_exe().unwrap())
++            .args([
++                "--exact",
++                "cross_backend::postgres_script_failure_state",
++                "--ignored",
++                "--nocapture",
++            ])
++            .env("RHAI_TEST_SCRIPT_CHILD_SCHEMA", schema)
++            .env("RHAI_TEST_SCRIPT_CHILD_PATH", script.path())
++            .output()
++            .unwrap();
++        assert_eq!(output.status.code(), Some(1), "{output:?}");
++        let error = String::from_utf8_lossy(&output.stderr);
++        assert!(error.to_lowercase().contains("check"), "{error}");
++        let rows = runtime
++            .block_on(
++                users::Entity::find()
++                    .order_by_asc(users::Column::Id)
++                    .all(&db),
++            )
++            .unwrap();
++        expected.iter_mut().find(|row| row.id == 42).unwrap().age += 1;
++        assert_eq!(rows, expected);
++    });
++}
++
++#[test]
++#[ignore = "unresolved: shared-pool errors can be reported after a write commits"]
++fn postgres_shared_pool_concurrency() {
++    with_postgres(|runtime, db| {
++        let (successes, errors) = std::thread::scope(|scope| {
++            let mut workers = Vec::new();
++            for _ in 0..4 {
++                let db = db.clone();
++                workers.push(scope.spawn(move || {
++                    let mut backend = SeaOrmBackend::new(db).unwrap();
++                    backend.register::<users::Entity>("users").unwrap();
++                    let mut engine = Engine::new();
++                    db::register(&mut engine, Arc::new(backend)).unwrap();
++                    let mut successes = 0;
++                    let mut errors = Vec::new();
++                    for _ in 0..10 {
++                        match engine.eval::<i64>("@users[42] do update age += 1") {
++                            Ok(1) => successes += 1,
++                            Ok(count) => panic!("unexpected update count: {count}"),
++                            Err(error) => errors.push(error.to_string()),
++                        }
++                    }
++                    (successes, errors)
++                }));
++            }
++            workers
++                .into_iter()
++                .map(|worker| worker.join().unwrap())
++                .fold((0, Vec::new()), |(count, mut errors), (n, failures)| {
++                    errors.extend(failures);
++                    (count + n, errors)
++                })
++        });
++        let row = runtime
++            .block_on(users::Entity::find_by_id(42).one(&db))
++            .unwrap()
++            .unwrap();
++        let failed = errors.len();
++        assert_eq!(
++            row.age,
++            30 + successes,
++            "database changed despite reported errors; {successes} successes, {failed} errors: {errors:?}"
++        );
++        if !errors.is_empty() {
++            eprintln!("{failed} updates reported errors without changing the row: {errors:?}");
++        }
++    });
++}
++
++#[test]
++#[ignore = "diagnostic: compares shared-pool behavior without the console backend"]
++fn postgres_pool_cross_runtime_control() {
++    with_postgres(|runtime, db| {
++        let (successes, errors) = std::thread::scope(|scope| {
++            let barrier = Arc::new(Barrier::new(4));
++            let mut workers = Vec::new();
++            for _ in 0..4 {
++                let db = db.clone();
++                let barrier = barrier.clone();
++                workers.push(scope.spawn(move || {
++                    let worker = tokio::runtime::Builder::new_current_thread()
++                        .enable_all()
++                        .build()
++                        .unwrap();
++                    barrier.wait();
++                    worker.block_on(async {
++                        let mut successes = 0;
++                        let mut errors = Vec::new();
++                        for _ in 0..10 {
++                            match db
++                                .execute_unprepared("UPDATE users SET age = age + 1 WHERE id = 42")
++                                .await
++                            {
++                                Ok(result) if result.rows_affected() == 1 => successes += 1,
++                                Ok(result) => {
++                                    panic!("unexpected update count: {}", result.rows_affected())
++                                }
++                                Err(error) => errors.push(error.to_string()),
++                            }
++                        }
++                        (successes, errors)
++                    })
++                }));
++            }
++            workers
++                .into_iter()
++                .map(|worker| worker.join().unwrap())
++                .fold((0, Vec::new()), |(count, mut errors), (n, failures)| {
++                    errors.extend(failures);
++                    (count + n, errors)
++                })
++        });
++        let row = runtime
++            .block_on(users::Entity::find_by_id(42).one(&db))
++            .unwrap()
++            .unwrap();
++        assert_eq!(
++            row.age,
++            30 + successes,
++            "direct SeaORM writes changed the database despite errors; {successes} successes: {errors:?}"
++        );
++        if !errors.is_empty() {
++            eprintln!("direct SeaORM writes reported errors without changing the row: {errors:?}");
++        }
++    });
++}
+diff --git a/tests/db/main.rs b/tests/db/main.rs
+new file mode 100644
+index 0000000..2c08cf5
+--- /dev/null
++++ b/tests/db/main.rs
+@@ -0,0 +1,7 @@
++#![cfg(feature = "db")]
++
++#[cfg(feature = "db-sea-orm")]
++mod cross_backend;
++mod mock;
++#[cfg(feature = "db-sea-orm")]
++mod sea_orm;
+diff --git a/tests/db/mock.rs b/tests/db/mock.rs
+new file mode 100644
+index 0000000..aa25ec3
+--- /dev/null
++++ b/tests/db/mock.rs
+@@ -0,0 +1,950 @@
++use std::io::Write;
++use std::sync::{Arc, Mutex};
++
++use rhai_console::db::{
++    self, AssignmentOp, Backend, Condition, DateUnit, Field, FieldType, Function, Model, Mutation,
++    MutationResult, Operator, Read, ReadResult,
++};
++use rhai_console::rhai::{Dynamic, Engine, EvalAltResult, Map, Module, Scope};
++
++#[derive(Default)]
++struct TestBackend {
++    // Recording only accepted requests lets tests verify pre-read failures.
++    requests: Mutex<Vec<(String, Read)>>,
++    mutations: Mutex<Vec<Mutation>>,
++}
++
++impl Backend for TestBackend {
++    fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>> {
++        let keys: Vec<String> = match name {
++            "users" => vec!["id".into()],
++            "orders" => vec!["account".into(), "id".into()],
++            "wide" => (0..16).map(|i| format!("key{i}")).collect(),
++            _ => return Err(format!("unknown model `{name}`").into()),
++        };
++        let mut fields: Vec<_> = [
++            "id",
++            "age",
++            "active",
++            "account",
++            "name",
++            "created_at",
++            "asc",
++            "desc",
++        ]
++        .into_iter()
++        .map(|name| Field {
++            name: name.to_owned(),
++            field_type: match name {
++                "id" | "age" => FieldType::Integer,
++                "active" => FieldType::Boolean,
++                "account" | "name" => FieldType::String,
++                "created_at" => FieldType::DateTime,
++                _ => FieldType::Other,
++            },
++        })
++        .collect();
++        if name == "wide" {
++            fields.extend(keys.iter().map(|name| Field {
++                name: name.clone(),
++                field_type: FieldType::Integer,
++            }));
++            fields.extend((0..64).map(|i| Field {
++                name: format!("field{i}"),
++                field_type: FieldType::Integer,
++            }));
++        }
++        Ok(Model {
++            fields,
++            key_fields: keys,
++        })
++    }
++
++    fn read(
++        &self,
++        model: &str,
++        read: Read,
++        _max_rows: usize,
++    ) -> Result<ReadResult, Box<EvalAltResult>> {
++        if let Read::Key(key) = &read {
++            let valid = match model {
++                "users" => key[0].is_int() || key[0].is_string(),
++                "orders" => key[0].is_string() && key[1].is_int(),
++                "wide" => key.iter().all(Dynamic::is_int),
++                _ => false,
++            };
++            if !valid {
++                return Err("invalid key type".into());
++            }
++            if model == "users" && key[0].as_int().ok() == Some(999) {
++                return Err("backend unavailable".into());
++            }
++        }
++        let is_filter = matches!(read, Read::Filter(_) | Read::Selection(_));
++        self.requests.lock().unwrap().push((model.to_owned(), read));
++        let mut record = Map::new();
++        record.insert("email".into(), "matched".into());
++        record.insert("status".into(), "ready".into());
++        Ok(if is_filter {
++            ReadResult::Records(vec![record])
++        } else {
++            ReadResult::Record(record)
++        })
++    }
++
++    fn mutate(
++        &self,
++        _model: &str,
++        mutation: Mutation,
++    ) -> Result<MutationResult, Box<EvalAltResult>> {
++        let result = if matches!(mutation, Mutation::Insert { .. }) {
++            MutationResult::Record(Map::new())
++        } else {
++            MutationResult::Count(1)
++        };
++        self.mutations.lock().unwrap().push(mutation);
++        Ok(result)
++    }
++}
++
++fn setup() -> (Engine, Arc<TestBackend>) {
++    let mut engine = Engine::new();
++    let backend = Arc::new(TestBackend::default());
++    db::register(&mut engine, backend.clone()).unwrap();
++    (engine, backend)
++}
++
++#[test]
++fn mutation_guard_receives_each_target_and_denies_before_backend() {
++    let backend = Arc::new(TestBackend::default());
++    let calls = Arc::new(Mutex::new(Vec::new()));
++    let recorded = calls.clone();
++    let guarded = db::guard_mutations(backend.clone(), move |model, mutation| {
++        recorded
++            .lock()
++            .unwrap()
++            .push((model.to_owned(), mutation.clone()));
++        Err("write rejected by policy".into())
++    });
++    let mut engine = Engine::new();
++    db::register(&mut engine, guarded).unwrap();
++    engine.run("@users[42]").unwrap();
++    engine.run("@users::new").unwrap();
++    assert!(calls.lock().unwrap().is_empty());
++
++    for script in [
++        "@users do insert age = 1",
++        "@users[42] do insert age = 1",
++        "@users[42] do update age = 1",
++        "@users where active do update age = 1",
++        "@users::all do update age = 1",
++        "@users[42] do delete",
++        "@users where active do delete",
++        "@users::all do delete",
++    ] {
++        let error = engine.run(script).unwrap_err().to_string();
++        assert!(
++            error.contains("write rejected by policy"),
++            "{script}: {error}"
++        );
++    }
++    let calls = calls.lock().unwrap();
++    assert_eq!(calls.len(), 8);
++    assert!(calls.iter().all(|(model, _)| model == "users"));
++    assert!(matches!(&calls[0].1, Mutation::Insert { key: None, .. }));
++    assert!(
++        matches!(&calls[1].1, Mutation::Insert { key: Some(key), .. } if key[0].as_int().unwrap() == 42)
++    );
++    assert!(
++        matches!(&calls[2].1, Mutation::Update { target: Some(Read::Key(key)), all: false, .. } if key[0].as_int().unwrap() == 42)
++    );
++    assert!(matches!(
++        &calls[3].1,
++        Mutation::Update {
++            target: Some(Read::Filter(_)),
++            all: false,
++            ..
++        }
++    ));
++    assert!(matches!(
++        &calls[4].1,
++        Mutation::Update {
++            target: None,
++            all: true,
++            ..
++        }
++    ));
++    assert!(matches!(
++        &calls[5].1,
++        Mutation::Delete {
++            target: Some(Read::Key(_)),
++            all: false
++        }
++    ));
++    assert!(matches!(
++        &calls[6].1,
++        Mutation::Delete {
++            target: Some(Read::Filter(_)),
++            all: false
++        }
++    ));
++    assert!(matches!(
++        &calls[7].1,
++        Mutation::Delete {
++            target: None,
++            all: true
++        }
++    ));
++    assert!(backend.mutations.lock().unwrap().is_empty());
++}
++
++#[test]
++fn mutation_guard_allows_selected_writes_and_is_registration_scoped() {
++    let backend = Arc::new(TestBackend::default());
++    let guarded = db::guard_mutations(backend.clone(), |_, mutation| match mutation {
++        Mutation::Delete { .. } => Err("deletes are disabled".into()),
++        _ => Ok(()),
++    });
++    let mut guarded_engine = Engine::new();
++    db::register(&mut guarded_engine, guarded).unwrap();
++    let mut unguarded_engine = Engine::new();
++    db::register(&mut unguarded_engine, backend.clone()).unwrap();
++
++    assert_eq!(
++        guarded_engine
++            .eval::<i64>("@users[42] do update age = 5")
++            .unwrap(),
++        1
++    );
++    assert!(guarded_engine.run("@users[42] do delete").is_err());
++    assert_eq!(
++        unguarded_engine
++            .eval::<i64>("@users[42] do delete")
++            .unwrap(),
++        1
++    );
++    assert!(guarded_engine
++        .run("@users[42] do update missing = 1")
++        .is_err());
++    let mutations = backend.mutations.lock().unwrap();
++    assert_eq!(mutations.len(), 2);
++    assert!(matches!(mutations[0], Mutation::Update { .. }));
++    assert!(matches!(mutations[1], Mutation::Delete { .. }));
++}
++
++#[test]
++fn expanded_grammar_preserves_captures_and_limits() {
++    let (engine, backend) = setup();
++    let operators = ["=", "+=", "-=", "*=", "/=", "%="];
++    let assignments = (0..64)
++        .map(|index| {
++            format!(
++                "field{index} {} {index}",
++                operators[index % operators.len()]
++            )
++        })
++        .collect::<Vec<_>>()
++        .join(", ");
++    let keys = (0..16)
++        .map(|i| i.to_string())
++        .collect::<Vec<_>>()
++        .join(", ");
++    let order = (0..32)
++        .map(|i| match i % 4 {
++            0 => format!("field{i} desc"),
++            1 => format!("+field{i}"),
++            2 => format!("field{i} asc"),
++            _ => format!("-field{i}"),
++        })
++        .collect::<Vec<_>>()
++        .join(", ");
++    for script in [
++        format!("@wide[{keys}] do update {assignments}"),
++        format!("@wide where active do update {assignments}"),
++        format!("@wide::all do update {assignments}"),
++    ] {
++        assert_eq!(engine.eval::<i64>(&script).unwrap(), 1);
++    }
++    for mutation in backend.mutations.lock().unwrap().iter() {
++        let Mutation::Update { assignments, .. } = mutation else {
++            panic!("expected update");
++        };
++        assert_eq!(assignments.len(), 64);
++        for (index, assignment) in assignments.iter().enumerate() {
++            assert_eq!(assignment.field, format!("field{index}"));
++            assert!(matches!(
++                (index % 6, &assignment.op),
++                (0, AssignmentOp::Set)
++                    | (1, AssignmentOp::Add)
++                    | (2, AssignmentOp::Sub)
++                    | (3, AssignmentOp::Mul)
++                    | (4, AssignmentOp::Div)
++                    | (5, AssignmentOp::Rem)
++            ));
++            let Condition::Value(value) = &assignment.value else {
++                panic!("expected captured value");
++            };
++            assert_eq!(value.as_int().unwrap(), index as i64);
++        }
++    }
++    let _ = engine
++        .eval::<Dynamic>(&format!("@wide::all order {order}"))
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    let Read::Selection(selection) = &requests[0].1 else {
++        panic!("expected selection");
++    };
++    assert_eq!(selection.order.len(), 48);
++    for (index, key) in selection.order[..32].iter().enumerate() {
++        assert_eq!(key.field, format!("field{index}"));
++        assert_eq!(
++            key.direction,
++            if matches!(index % 4, 0 | 3) {
++                db::SortDirection::Desc
++            } else {
++                db::SortDirection::Asc
++            }
++        );
++    }
++    drop(requests);
++    let insert = (0..64)
++        .map(|i| format!("field{i} = {i}"))
++        .collect::<Vec<_>>()
++        .join(", ");
++    let _ = engine
++        .eval::<Dynamic>(&format!("@wide do insert {insert}"))
++        .unwrap();
++    let mutations = backend.mutations.lock().unwrap();
++    let Mutation::Insert { values, .. } = &mutations[3] else {
++        panic!("expected insert");
++    };
++    for i in 0..64 {
++        assert_eq!(values[format!("field{i}").as_str()].as_int().unwrap(), i);
++    }
++    drop(mutations);
++    assert!(engine.compile(format!("@wide[{keys}, 16]")).is_err());
++    assert!(engine
++        .compile(format!("@wide::all order {order}, field32"))
++        .is_err());
++    assert!(engine
++        .compile(format!("@wide::all do update {assignments}, field64 = 64"))
++        .is_err());
++    assert!(engine
++        .compile(format!("@wide do insert {insert}, field64 = 64"))
++        .is_err());
++    assert!(engine.compile("@users do insert age += 2").is_err());
++    assert_eq!(engine.eval::<i64>("let x = 1; x += 2; x").unwrap(), 3);
++}
++
++#[test]
++fn order_supports_direction_alternatives_per_field() {
++    let (engine, backend) = setup();
++    for script in [
++        "@users::all order age desc, +name, active asc",
++        "@users where active order age desc, +name, active asc",
++        "@users order age desc, +name, active asc",
++    ] {
++        let _ = engine.eval::<Dynamic>(script).unwrap();
++    }
++    let requests = backend.requests.lock().unwrap();
++    for (_, request) in requests.iter() {
++        let Read::Selection(selection) = request else {
++            panic!("expected selection");
++        };
++        assert_eq!(
++            selection
++                .order
++                .iter()
++                .map(|sort| (&*sort.field, sort.direction))
++                .collect::<Vec<_>>(),
++            [
++                ("age", db::SortDirection::Desc),
++                ("name", db::SortDirection::Asc),
++                ("active", db::SortDirection::Asc),
++                ("id", db::SortDirection::Asc),
++            ]
++        );
++    }
++    drop(requests);
++    let _ = engine
++        .eval::<Dynamic>("@users::all order desc, asc")
++        .unwrap();
++    for script in [
++        "@users::all order +age asc",
++        "@users::all order -age desc",
++        "@users::all order +age desc",
++        "@users::all order -age asc",
++        "@users::all order age desc, -name asc",
++        "@users::all order age desc, age asc",
++        "@users::all order missing desc",
++    ] {
++        let count = backend.requests.lock().unwrap().len();
++        assert!(engine.run(script).is_err(), "{script}");
++        assert_eq!(backend.requests.lock().unwrap().len(), count, "{script}");
++    }
++    let count = backend.requests.lock().unwrap().len();
++    assert!(engine.run("@users::all order age + name").is_err());
++    assert_eq!(backend.requests.lock().unwrap().len(), count + 1);
++}
++
++#[test]
++fn key_forms_leave_following_access_to_rhai() {
++    let (engine, backend) = setup();
++    assert_eq!(
++        engine.eval::<String>("@users.alice.email").unwrap(),
++        "matched"
++    );
++    assert_eq!(
++        engine.eval::<String>("@users[42].email").unwrap(),
++        "matched"
++    );
++    assert_eq!(
++        engine
++            .eval::<String>("@orders[\"acme\", 42].status")
++            .unwrap(),
++        "ready"
++    );
++    let requests = backend.requests.lock().unwrap();
++    let Read::Key(key) = &requests[0].1 else {
++        panic!("expected key")
++    };
++    assert_eq!(key[0].clone_cast::<String>(), "alice");
++    let Read::Key(key) = &requests[2].1 else {
++        panic!("expected key")
++    };
++    assert_eq!(key[0].clone_cast::<String>(), "acme");
++    assert_eq!(key[1].as_int().unwrap(), 42);
++}
++
++#[test]
++fn invalid_keys_and_malformed_syntax_do_not_reach_backend() {
++    let (engine, backend) = setup();
++    for script in [
++        "@orders.acme[42].status",
++        "@orders[\"acme\"]",
++        "@orders[42, \"acme\"]",
++        "@users[42, 43]",
++        "@users[42,]",
++        "@users",
++    ] {
++        assert!(engine.eval::<Dynamic>(script).is_err(), "{script}");
++    }
++    assert!(backend.requests.lock().unwrap().is_empty());
++}
++
++#[test]
++fn invalid_mutation_keys_and_key_collisions_do_not_reach_backend() {
++    let (engine, backend) = setup();
++    for (script, message) in [
++        ("@users[()] do update age = 1", "key cannot be null"),
++        ("@users[()] do delete", "key cannot be null"),
++        ("@users[()] do insert age = 1", "key cannot be null"),
++        (
++            "@users[42] do insert id = 42",
++            "key field `id` is supplied more than once",
++        ),
++        (
++            "@orders[\"acme\", 42] do insert => #{ account: \"other\" }",
++            "key field `account` is supplied more than once",
++        ),
++    ] {
++        let error = engine.run(script).unwrap_err().to_string();
++        assert!(error.contains(message), "{script}: {error}");
++    }
++    assert!(backend.mutations.lock().unwrap().is_empty());
++}
++
++#[test]
++fn supports_up_to_16_key_components() {
++    let (engine, backend) = setup();
++    let keys = ["1"; 16].join(", ");
++    let _ = engine.eval::<Dynamic>(&format!("@wide[{keys}]")).unwrap();
++    let Read::Key(key) = &backend.requests.lock().unwrap()[0].1 else {
++        panic!("expected key");
++    };
++    assert_eq!(key.len(), 16);
++    assert!(engine
++        .eval::<Dynamic>(&format!("@wide[{keys}, 1]"))
++        .is_err());
++}
++
++#[test]
++fn backend_errors_are_returned_to_the_script() {
++    let (engine, backend) = setup();
++    let error = engine.eval::<Dynamic>("@users[999]").unwrap_err();
++    assert!(error.to_string().contains("backend unavailable"));
++    assert!(backend.requests.lock().unwrap().is_empty());
++}
++
++#[test]
++fn mismatched_backend_result_shapes_are_errors() {
++    // A buggy adapter must not leak the wrong Rhai result shape to scripts.
++    struct WrongShape;
++
++    impl Backend for WrongShape {
++        fn model(&self, name: &str) -> Result<Model, Box<EvalAltResult>> {
++            TestBackend::default().model(name)
++        }
++
++        fn read(
++            &self,
++            _model: &str,
++            read: Read,
++            _max_rows: usize,
++        ) -> Result<ReadResult, Box<EvalAltResult>> {
++            Ok(match read {
++                Read::Key(_) => ReadResult::Records(Vec::new()),
++                Read::Filter(_) | Read::Selection(_) | Read::Count(_) => {
++                    ReadResult::Record(Map::new())
++                }
++            })
++        }
++
++        fn mutate(
++            &self,
++            _model: &str,
++            mutation: Mutation,
++        ) -> Result<MutationResult, Box<EvalAltResult>> {
++            Ok(match mutation {
++                Mutation::Insert { .. } => MutationResult::Count(1),
++                Mutation::Update { .. } | Mutation::Delete { .. } => {
++                    MutationResult::Record(Map::new())
++                }
++            })
++        }
++    }
++
++    let mut engine = Engine::new();
++    db::register(&mut engine, Arc::new(WrongShape)).unwrap();
++    assert!(engine
++        .eval::<Dynamic>("@users[42]")
++        .unwrap_err()
++        .to_string()
++        .contains("array for a keyed read"));
++    assert!(engine
++        .eval::<Dynamic>("@users where active")
++        .unwrap_err()
++        .to_string()
++        .contains("record for a filtered read"));
++    for (script, message) in [
++        ("@users where active count", "unexpected result for a count"),
++        ("@users where active exists", "unexpected result for exists"),
++        (
++            "@users[42] do insert age = 10",
++            "unexpected result for an insert",
++        ),
++        (
++            "@users[42] do update age = 10",
++            "unexpected result for a mutation",
++        ),
++        ("@users[42] do delete", "unexpected result for a mutation"),
++    ] {
++        let error = engine.eval::<Dynamic>(script).unwrap_err().to_string();
++        assert!(error.contains(message), "{script}: {error}");
++    }
++}
++
++#[test]
++fn filters_capture_variables_and_preserve_expression_structure() {
++    let (engine, backend) = setup();
++    let mut scope = Scope::new();
++    scope.push("minimum", 18_i64);
++    let _ = engine
++        .eval_with_scope::<Dynamic>(&mut scope, "@users where active && age > minimum")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    let Read::Filter(Condition::Binary {
++        op: Operator::And,
++        left,
++        right,
++    }) = &requests[0].1
++    else {
++        panic!("expected conjunction");
++    };
++    assert!(matches!(&**left, Condition::Field(name) if name == "active"));
++    let Condition::Binary {
++        op: Operator::Gt,
++        left,
++        right,
++    } = &**right
++    else {
++        panic!("expected comparison");
++    };
++    assert!(matches!(&**left, Condition::Field(name) if name == "age"));
++    assert!(matches!(&**right, Condition::Value(value) if value.as_int().unwrap() == 18));
++}
++
++#[test]
++fn field_collisions_and_unsupported_filters_fail_before_reading() {
++    let (mut engine, backend) = setup();
++    let mut globals = Module::new();
++    globals.set_var("active", true);
++    engine.register_global_module(globals.into());
++    for script in [
++        "let age = 30; @users where age > 18",
++        "@users where active",
++        "@users where missing > 0",
++    ] {
++        assert!(engine.eval::<Dynamic>(script).is_err(), "{script}");
++    }
++    assert!(backend.requests.lock().unwrap().is_empty());
++}
++
++#[test]
++fn column_free_subexpressions_are_evaluated_once() {
++    let (mut engine, backend) = setup();
++    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let called = calls.clone();
++    engine.register_fn("threshold", move |n: i64| {
++        called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        n * 2
++    });
++    let _ = engine
++        .eval::<Dynamic>("let n = 9; @users where age > threshold(n) + 1")
++        .unwrap();
++    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
++    let requests = backend.requests.lock().unwrap();
++    assert!(matches!(&requests[0].1, Read::Filter(Condition::Binary {
++        op: Operator::Gt, right, ..
++    }) if matches!(&**right, Condition::Value(value) if value.as_int().unwrap() == 19)));
++}
++
++#[test]
++fn unsafe_standalone_filters_are_rejected_before_backend_read() {
++    let (engine, backend) = setup();
++    for (script, message) in [
++        ("@users where true", "literal `where true` is not allowed"),
++        (
++            "@users where (true) count",
++            "literal `where true` is not allowed",
++        ),
++        (
++            "let cond = true; @users where cond",
++            "standalone filter `cond` must be a database field",
++        ),
++        (
++            "let cond = false; @users where (cond)",
++            "standalone filter `cond` must be a database field",
++        ),
++        (
++            "const cond = true; @users where cond",
++            "standalone filter `cond` must be a database field",
++        ),
++        (
++            "@users where activ",
++            "standalone filter `activ` must be a database field",
++        ),
++    ] {
++        let error = engine.eval::<Dynamic>(script).unwrap_err().to_string();
++        assert!(error.contains(message), "{script}: {error}");
++    }
++    assert!(backend.requests.lock().unwrap().is_empty());
++
++    for script in [
++        "@users where active",
++        "@users where false",
++        "@users where true && active",
++        "let minimum = 18; @users where age > minimum",
++    ] {
++        let _ = engine
++            .eval::<Dynamic>(script)
++            .unwrap_or_else(|error| panic!("{script}: {error}"));
++    }
++    assert_eq!(backend.requests.lock().unwrap().len(), 4);
++}
++
++#[test]
++fn literal_null_and_strings_are_distinct_from_variables() {
++    let (engine, backend) = setup();
++    let _ = engine.eval::<Dynamic>("@users where age == ()").unwrap();
++    let _ = engine
++        .eval::<Dynamic>("@users where age == \"age\"")
++        .unwrap();
++    let _ = engine
++        .eval::<Dynamic>("let value = (); @users where age == value")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    assert!(matches!(&requests[0].1, Read::Filter(Condition::IsNull(_))));
++    assert!(matches!(&requests[1].1, Read::Filter(Condition::Binary {
++        op: Operator::Eq, right, ..
++    }) if matches!(&**right, Condition::Value(value) if value.clone_cast::<String>() == "age")));
++    assert!(matches!(&requests[2].1, Read::Filter(Condition::Binary {
++        op: Operator::Eq, right, ..
++    }) if matches!(&**right, Condition::Value(value) if value.is_unit())));
++}
++
++#[test]
++fn length_methods_and_properties_translate_without_evaluating_fields() {
++    let (engine, backend) = setup();
++    for script in ["@users where name.len() > 5", "@users where name.len > 5"] {
++        let _ = engine.eval::<Dynamic>(script).unwrap();
++    }
++    let requests = backend.requests.lock().unwrap();
++    for (_, request) in requests.iter() {
++        assert!(matches!(request, Read::Filter(Condition::Binary {
++            op: Operator::Gt, left, ..
++        }) if matches!(&**left, Condition::Function {
++            function: Function::Length, arguments
++        } if matches!(&arguments[..], [Condition::Field(name)] if name == "name"))));
++    }
++}
++
++#[test]
++fn coalescing_translates_to_database_function() {
++    let (engine, backend) = setup();
++    let _ = engine
++        .eval::<Dynamic>("@users where (name ?? \"unknown\") == \"Ann\"")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    assert!(matches!(&requests[0].1, Read::Filter(Condition::Binary {
++        op: Operator::Eq, left, ..
++    }) if matches!(&**left, Condition::Function {
++        function: Function::Coalesce, arguments
++    } if matches!(&arguments[..], [Condition::Field(name), Condition::Value(value)]
++        if name == "name" && value.clone_cast::<String>() == "unknown"))));
++}
++
++#[test]
++fn common_sql_functions_preserve_their_arguments() {
++    let (engine, backend) = setup();
++    let cases = [
++        (
++            "@users where name.concat(\"!\") == \"Ann!\"",
++            Function::Concat,
++        ),
++        ("@users where name.upper == \"ANN\"", Function::Upper),
++        ("@users where lower(name) == \"ann\"", Function::Lower),
++        ("@users where name.trim == \"Ann\"", Function::Trim),
++        (
++            "@users where name.substring(1, 2) == \"An\"",
++            Function::Substring,
++        ),
++        (
++            "@users where name.replace(\"A\", \"B\") == \"Bnn\"",
++            Function::Replace,
++        ),
++        ("@users where age.round(2) > 1", Function::Round),
++        ("@users where age.floor > 1", Function::Floor),
++        ("@users where age.ceil > 1", Function::Ceil),
++        ("@users where age.abs > 1", Function::Abs),
++        ("@users where sign(age) > 0", Function::Sign),
++    ];
++    for (script, _) in cases {
++        let _ = engine.eval::<Dynamic>(script).unwrap();
++    }
++    let requests = backend.requests.lock().unwrap();
++    for ((_, expected), (_, request)) in cases.iter().zip(requests.iter()) {
++        assert!(
++            matches!(request, Read::Filter(Condition::Binary { left, .. })
++            if matches!(&**left, Condition::Function { function, arguments }
++                if function == expected && matches!(arguments.first(), Some(Condition::Field(_)))))
++        );
++    }
++    let Read::Filter(Condition::Binary { left, .. }) = &requests[5].1 else {
++        panic!("expected comparison");
++    };
++    let Condition::Function { arguments, .. } = &**left else {
++        panic!("expected function");
++    };
++    assert!(matches!(&arguments[..], [
++        Condition::Field(name), Condition::Value(find), Condition::Value(replacement)
++    ] if name == "name"
++        && find.clone_cast::<String>() == "A"
++        && replacement.clone_cast::<String>() == "B"));
++}
++
++#[test]
++fn nested_method_arguments_are_translated() {
++    let (engine, backend) = setup();
++    let _ = engine
++        .eval::<Dynamic>("@users where name.replace(upper(name), \"x\") == \"x\"")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    assert!(
++        matches!(&requests[0].1, Read::Filter(Condition::Binary { left, .. })
++        if matches!(&**left, Condition::Function { function: Function::Replace, arguments }
++            if matches!(&arguments[..], [
++                Condition::Field(_),
++                Condition::Function { function: Function::Upper, .. },
++                Condition::Value(_)
++            ])))
++    );
++}
++
++#[test]
++fn nested_method_calls_walk_all_arguments() {
++    let (engine, backend) = setup();
++    let _ = engine
++        .eval::<Dynamic>("@users where name.replace(name.concat(\"!\"), \"x\") == \"x\"")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    assert!(
++        matches!(&requests[0].1, Read::Filter(Condition::Binary { left, .. })
++        if matches!(&**left, Condition::Function { function: Function::Replace, arguments }
++            if matches!(&arguments[..], [
++                Condition::Field(name),
++                Condition::Function { function: Function::Concat, arguments: nested },
++                Condition::Value(replacement)
++            ] if name == "name"
++                && matches!(&nested[..], [Condition::Field(_), Condition::Value(value)]
++                    if value.clone_cast::<String>() == "!")
++                && replacement.clone_cast::<String>() == "x")))
++    );
++}
++
++#[test]
++fn containment_operators_and_method_preserve_argument_order() {
++    let (engine, backend) = setup();
++    for script in [
++        "@users where \"nn\" in name",
++        "@users where name.contains(\"nn\")",
++        "@users where \"nn\" !in name",
++    ] {
++        let _ = engine.eval::<Dynamic>(script).unwrap();
++    }
++    let requests = backend.requests.lock().unwrap();
++    for (index, (_, request)) in requests.iter().enumerate() {
++        let Read::Filter(condition) = request else {
++            panic!("expected filter");
++        };
++        let condition = match (index, condition) {
++            (2, Condition::Not(inner)) => &**inner,
++            (2, _) => panic!("expected negated containment"),
++            (_, condition) => condition,
++        };
++        assert!(matches!(condition, Condition::Function {
++            function: Function::Contains, arguments
++        } if matches!(&arguments[..], [
++            Condition::Field(name), Condition::Value(needle)
++        ] if name == "name" && needle.clone_cast::<String>() == "nn")));
++    }
++}
++
++#[test]
++fn like_preserves_raw_pattern_and_binds_more_tightly_than_and() {
++    let (engine, backend) = setup();
++    let _ = engine
++        .eval::<Dynamic>("let pattern = \"A%_\"; @users where name like pattern && active")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    let Read::Filter(Condition::Binary {
++        op: Operator::And,
++        left,
++        right,
++    }) = &requests[0].1
++    else {
++        panic!("expected conjunction");
++    };
++    assert!(matches!(&**left, Condition::Function {
++        function: Function::Like, arguments
++    } if matches!(&arguments[..], [
++        Condition::Field(name), Condition::Value(pattern)
++    ] if name == "name" && pattern.clone_cast::<String>() == "A%_")));
++    assert!(matches!(&**right, Condition::Field(name) if name == "active"));
++    drop(requests);
++
++    assert!(engine
++        .eval::<Dynamic>("let name = \"Ann\"; @users where name like \"A%\"")
++        .is_err());
++    assert_eq!(backend.requests.lock().unwrap().len(), 1);
++}
++
++#[test]
++fn date_functions_are_preserved_for_backend_translation() {
++    let (engine, backend) = setup();
++    let cases = [
++        (
++            "@users where created_at.year == 2026",
++            Function::DatePart(DateUnit::Year),
++        ),
++        (
++            "@users where created_at.add_months(1) > created_at",
++            Function::DateAdd(DateUnit::Month),
++        ),
++        (
++            "@users where created_at.sub_days(2) < created_at",
++            Function::DateSubtract(DateUnit::Day),
++        ),
++        (
++            "@users where created_at.diff_hours(created_at) == 0",
++            Function::DateDifference(DateUnit::Hour),
++        ),
++        (
++            "@users where created_at.truncate(\"day\") == created_at",
++            Function::DateTruncate,
++        ),
++        (
++            "@users where created_at.format(\"%Y-%m-%d\") == \"2026-12-18\"",
++            Function::DateFormat,
++        ),
++        (
++            "@users where date(\"2026-12-18\") == created_at",
++            Function::ParseDate,
++        ),
++        (
++            "@users where datetime(\"2026-12-18T00:00:00Z\") == created_at",
++            Function::ParseDateTime,
++        ),
++        ("@users where today() == created_at", Function::CurrentDate),
++        ("@users where now() > created_at", Function::CurrentDateTime),
++    ];
++    for (script, _) in cases {
++        let _ = engine.eval::<Dynamic>(script).unwrap();
++    }
++    let requests = backend.requests.lock().unwrap();
++    for ((_, expected), (_, request)) in cases.iter().zip(requests.iter()) {
++        assert!(
++            matches!(request, Read::Filter(Condition::Binary { left, .. })
++            if matches!(&**left, Condition::Function { function, .. } if function == expected))
++        );
++    }
++}
++
++#[test]
++fn date_comparison_preserves_field_and_iso_parameter_for_backend() {
++    let (engine, backend) = setup();
++    let _ = engine
++        .eval::<Dynamic>("@users where created_at >= \"2026-12-18T10:00:00Z\"")
++        .unwrap();
++    let requests = backend.requests.lock().unwrap();
++    assert!(matches!(&requests[0].1, Read::Filter(Condition::Binary {
++        op: Operator::Ge, left, right
++    }) if matches!(&**left, Condition::Field(name) if name == "created_at")
++        && matches!(&**right, Condition::Value(value)
++            if value.clone_cast::<String>() == "2026-12-18T10:00:00Z")));
++}
++
++#[test]
++fn unsupported_or_ambiguous_methods_do_not_reach_backend() {
++    let (engine, backend) = setup();
++    for script in [
++        "@users where name.capitalize() == \"x\"",
++        "@users where name.replace(\"x\") == \"x\"",
++        "@users where name?.len() > 5",
++        "let name = \"x\"; @users where name.len() > 5",
++    ] {
++        assert!(engine.eval::<Dynamic>(script).is_err(), "{script}");
++    }
++    assert!(backend.requests.lock().unwrap().is_empty());
++}
++
++#[test]
++fn console_runs_database_syntax_in_scripts() {
++    let backend = Arc::new(TestBackend::default());
++    let mut script = tempfile::Builder::new().suffix(".rhai").tempfile().unwrap();
++    writeln!(
++        script,
++        "if @users[42].email != \"matched\" {{ throw \"lookup failed\"; }}"
++    )
++    .unwrap();
++    writeln!(
++        script,
++        "if (@users where age > 18)[0].status != \"ready\" {{ throw \"filter failed\"; }}"
++    )
++    .unwrap();
++    rhai_console::Console::new(())
++        .with_db(backend.clone())
++        .run_with_args(vec![script.path().to_string_lossy().into_owned()])
++        .unwrap();
++    assert_eq!(backend.requests.lock().unwrap().len(), 2);
++}
+diff --git a/tests/db/sea_orm.rs b/tests/db/sea_orm.rs
+new file mode 100644
+index 0000000..41f2c05
+--- /dev/null
++++ b/tests/db/sea_orm.rs
+@@ -0,0 +1,1165 @@
++use std::io::Write;
++use std::sync::Arc;
++
++use rhai_console::db::{
++    self, sea_orm::SeaOrmBackend, Assignment, AssignmentOp, Backend, Condition, Mutation,
++    MutationResult, Read, Selection, SortDirection, SortKey,
++};
++use rhai_console::rhai::{Dynamic, Engine, Map};
++use sea_orm::{ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement};
++
++mod users {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "users")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub name: String,
++        pub age: i32,
++        pub active: bool,
++        pub email: Option<String>,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod orders {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "orders")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub account: String,
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub status: String,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod multi_keys {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "multi_keys")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub k1: i32,
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub k2: i32,
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub k3: i32,
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub k4: i32,
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub k5: i32,
++        pub value: i32,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod blobs {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "blobs")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub payload: Vec<u8>,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++mod numbers {
++    use sea_orm::entity::prelude::*;
++
++    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
++    #[sea_orm(table_name = "numbers")]
++    pub struct Model {
++        #[sea_orm(primary_key, auto_increment = false)]
++        pub id: i32,
++        pub amount: Option<f64>,
++    }
++
++    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
++    pub enum Relation {}
++
++    impl ActiveModelBehavior for ActiveModel {}
++}
++
++async fn setup() -> (DatabaseConnection, Arc<SeaOrmBackend>) {
++    let db = Database::connect("sqlite::memory:").await.unwrap();
++    db.execute_unprepared(
++        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER NOT NULL, active BOOLEAN NOT NULL, email TEXT);
++         INSERT INTO users VALUES (42, 'Ann', 30, 1, NULL), (43, 'Bea', 18, 1, 'bea@example.test'), (44, 'Cal', 12, 0, NULL);
++         CREATE TABLE orders (account TEXT NOT NULL, id INTEGER NOT NULL, status TEXT NOT NULL, PRIMARY KEY (account, id));
++         INSERT INTO orders VALUES ('acme', 42, 'ready');",
++    )
++    .await
++    .unwrap();
++    let mut backend = SeaOrmBackend::new(db.clone()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    backend.register::<orders::Entity>("orders").unwrap();
++    // No blobs table is created: an unsupported result type must fail before
++    // query execution, rather than producing a missing-table database error.
++    backend.register::<blobs::Entity>("blobs").unwrap();
++    (db, Arc::new(backend))
++}
++
++fn engine(backend: Arc<SeaOrmBackend>, cap: usize) -> Engine {
++    let mut engine = Engine::new();
++    db::register_with_limit(&mut engine, backend, cap).unwrap();
++    engine
++}
++
++#[test]
++fn sqlite_selection_order_limit_and_offset() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++
++    let records = engine
++        .eval::<rhai_console::rhai::Array>("@users where active order age offset 1 limit 2")
++        .unwrap();
++    assert_eq!(records.len(), 1);
++    let first = records[0].clone_cast::<Map>();
++    assert_eq!(first.get("age").unwrap().as_int().unwrap(), 30);
++
++    assert!(engine
++        .eval::<Dynamic>("@users where active limit -1")
++        .is_err());
++}
++
++#[test]
++fn sqlite_orders_by_explicit_direction() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++    let rows = engine
++        .eval::<rhai_console::rhai::Array>(
++            "@users::all order active desc, age asc offset 0 limit 3",
++        )
++        .unwrap();
++    let ages: Vec<_> = rows
++        .into_iter()
++        .map(|row| row.cast::<Map>()["age"].as_int().unwrap())
++        .collect();
++    assert_eq!(ages, [18, 30, 12]);
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where active order age desc first.age")
++            .unwrap(),
++        30
++    );
++}
++
++#[test]
++fn unsafe_standalone_filters_cannot_mutate_sqlite_rows() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++    let rows = || {
++        engine
++            .eval::<rhai_console::rhai::Array>("@users::all order id")
++            .unwrap()
++            .into_iter()
++            .map(|row| {
++                let row = row.cast::<Map>();
++                (
++                    row["id"].as_int().unwrap(),
++                    row["age"].as_int().unwrap(),
++                    row["active"].as_bool().unwrap(),
++                )
++            })
++            .collect::<Vec<_>>()
++    };
++    let original = rows();
++    for (script, message) in [
++        ("@users where true", "literal `where true` is not allowed"),
++        (
++            "@users where (true) count",
++            "literal `where true` is not allowed",
++        ),
++        (
++            "@users where true do update age = 99",
++            "literal `where true` is not allowed",
++        ),
++        (
++            "@users where (true) do delete",
++            "literal `where true` is not allowed",
++        ),
++        (
++            "let activ = true; @users where activ do update age = 99",
++            "standalone filter `activ` must be a database field",
++        ),
++        (
++            "const activ = true; @users where (activ) do delete",
++            "standalone filter `activ` must be a database field",
++        ),
++    ] {
++        let error = engine.eval::<Dynamic>(script).unwrap_err().to_string();
++        assert!(error.contains(message), "{script}: {error}");
++        assert_eq!(rows(), original, "{script}");
++    }
++
++    engine.run("@users where false do delete").unwrap();
++    assert_eq!(rows(), original);
++    engine
++        .run("@users where active do update age = age + 1")
++        .unwrap();
++    assert_eq!(
++        rows(),
++        vec![(42, 31, true), (43, 19, true), (44, 12, false)]
++    );
++    engine
++        .run("let minimum = 30; @users where age > minimum do update active = false")
++        .unwrap();
++    assert_eq!(
++        rows(),
++        vec![(42, 31, false), (43, 19, true), (44, 12, false)]
++    );
++    engine
++        .run("let cond = true; @users where cond == true do update age = age + 1")
++        .unwrap();
++    assert_eq!(
++        rows(),
++        vec![(42, 32, false), (43, 20, true), (44, 13, false)]
++    );
++}
++
++#[test]
++fn positional_reads_use_composite_keys_as_tiebreakers() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (db, backend) = runtime.block_on(setup());
++    runtime
++        .block_on(db.execute_unprepared(
++            "INSERT INTO orders VALUES ('zzz', 5, 'ready'), ('aaa', 7, 'ready'), ('aaa', 3, 'ready');",
++        ))
++        .unwrap();
++    let engine = engine(backend, 100);
++    let first = engine.eval::<Map>("@orders first").unwrap();
++    assert_eq!(first["account"].clone_cast::<String>(), "aaa");
++    assert_eq!(first["id"].as_int().unwrap(), 3);
++    let records = engine
++        .eval::<rhai_console::rhai::Array>("@orders order status tail 2")
++        .unwrap();
++    let accounts: Vec<_> = records
++        .into_iter()
++        .map(|record| record.cast::<Map>()["account"].clone_cast::<String>())
++        .collect();
++    assert_eq!(accounts, ["acme", "zzz"]);
++}
++
++#[test]
++fn sqlite_dsl_insert_update_and_delete_actions() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++
++    let draft = engine
++        .eval::<Map>("@users::new => #{ id: 50, name: \"Eve\", age: 20, active: true }")
++        .unwrap();
++    assert_eq!(draft.len(), 4);
++    assert!(engine.eval::<Map>("@users::new").unwrap().is_empty());
++
++    engine
++        .run("let t = #{ id: 51, name: \"Fay\", age: 21, active: true }; @users do insert => t")
++        .unwrap();
++    engine
++        .run("@users do insert id = 52, name = \"Gus\", age = 22, active = false")
++        .unwrap();
++    engine.run("@users[42] do update => #{ age: 31 }").unwrap();
++    engine
++        .run("@users[43] do update age = 19, name = \"Bee\"")
++        .unwrap();
++    let ann = engine.eval::<Map>("@users[42]").unwrap();
++    assert_eq!(ann.get("age").unwrap().as_int().unwrap(), 31);
++    let bee = engine.eval::<Map>("@users[43]").unwrap();
++    assert_eq!(bee.get("name").unwrap().clone_cast::<String>(), "Bee");
++
++    engine.run("@users[51] do delete").unwrap();
++    engine.run("@users where age > 20 do delete").unwrap();
++    assert!(engine.eval::<Dynamic>("@users[51]").is_err());
++
++    assert!(engine
++        .run("@users where age > 0 order age do delete")
++        .is_err());
++    engine.run("@users::all do update active = true").unwrap();
++
++    let ordered = engine
++        .eval::<rhai_console::rhai::Array>("@users::all order -age, name limit 2")
++        .unwrap();
++    assert_eq!(ordered.len(), 2);
++    assert_eq!(
++        ordered[0]
++            .clone_cast::<Map>()
++            .get("age")
++            .unwrap()
++            .as_int()
++            .unwrap(),
++        19
++    );
++    let first = engine.eval::<Map>("@users::all order age first").unwrap();
++    assert_eq!(first.get("age").unwrap().as_int().unwrap(), 12);
++    let last = engine.eval::<Map>("@users::all order age last").unwrap();
++    assert_eq!(last.get("age").unwrap().as_int().unwrap(), 19);
++    let tail = engine
++        .eval::<rhai_console::rhai::Array>("@users::all order age tail 2")
++        .unwrap();
++    let ages: Vec<_> = tail
++        .iter()
++        .map(|row| {
++            row.clone_cast::<Map>()
++                .get("age")
++                .unwrap()
++                .as_int()
++                .unwrap()
++        })
++        .collect();
++    assert_eq!(ages, vec![12, 19]);
++    assert!(engine
++        .eval::<Dynamic>("@users::all order age offset 1 last")
++        .is_err());
++    assert!(engine
++        .eval::<Dynamic>("@users::all order age, -age")
++        .is_err());
++    assert_eq!(
++        engine.eval::<i64>("@users where active count").unwrap(),
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where active")
++            .unwrap()
++            .len() as i64
++    );
++    assert!(engine.eval::<bool>("@users where age > 15 exists").unwrap());
++    assert!(!engine.eval::<bool>("@users where age > 99 exists").unwrap());
++    assert!(engine.eval::<Dynamic>("@users::all limit 1000").is_err());
++    let plus = engine.eval::<Map>("@users::all order +age first").unwrap();
++    assert_eq!(plus.get("age").unwrap().as_int().unwrap(), 12);
++    let shorthand = engine
++        .eval::<rhai_console::rhai::Array>("@users order -age limit 1")
++        .unwrap();
++    assert_eq!(shorthand.len(), 1);
++    assert!(engine.eval::<Dynamic>("@users").is_err());
++    assert!(engine.run("@users do delete").is_err());
++}
++
++#[test]
++fn sqlite_update_expressions_use_database_fields_atomically() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++
++    assert_eq!(
++        engine
++            .eval::<i64>("let step = 2; @users[42] do update age = age + step * 2")
++            .unwrap(),
++        1
++    );
++    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 34);
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where age - 4 == 30")
++            .unwrap()
++            .len(),
++        1
++    );
++    assert!(engine
++        .run("let age = 1; @users[42] do update age = age + 1")
++        .unwrap_err()
++        .to_string()
++        .contains("both a model field and a Rhai variable"));
++    assert!(engine
++        .run("@users[42] do update age = name + 1")
++        .unwrap_err()
++        .to_string()
++        .contains("text operands"));
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where age / 2.0 > 14.0")
++            .unwrap()
++            .len(),
++        1
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where -age < -25")
++            .unwrap()
++            .len(),
++        1
++    );
++    for (script, count) in [
++        ("@users where age / 2 == 9", 1),
++        ("@users where age / 2.0 == 9.0", 1),
++        ("@users where age % 5 == 4", 1),
++        ("@users where age / 0 == ()", 3),
++        ("let n = (); @users where age + n == ()", 3),
++    ] {
++        assert_eq!(
++            engine
++                .eval::<rhai_console::rhai::Array>(script)
++                .unwrap()
++                .len(),
++            count,
++            "{script}"
++        );
++    }
++}
++
++#[test]
++fn sqlite_compound_assignments_are_atomic_and_validate_before_writing() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++
++    assert_eq!(
++        engine
++            .eval::<i64>("@users[42] do update age += 2, name += \"!\"")
++            .unwrap(),
++        1
++    );
++    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 32);
++    assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann!");
++    for (script, expected) in [
++        ("@users[42] do update age -= 5", 27),
++        ("@users[42] do update age *= 2", 54),
++        ("@users[42] do update age /= 4", 13),
++        ("@users[42] do update age %= 5", 3),
++        ("@users[42] do update age += age * 2", 9),
++    ] {
++        assert_eq!(engine.eval::<i64>(script).unwrap(), 1);
++        assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), expected);
++    }
++
++    for script in [
++        "@users[42] do update age += 1, missing = 2",
++        "@users[42] do update age += 1, age -= 2",
++        "@users[42] do update age += 1, id += 2",
++        "@users[42] do update age += 1, active *= 2",
++        "@users[42] do update age += \"wrong\"",
++        "@users[42] do update name = \"changed\", age /= 0",
++    ] {
++        assert!(engine.run(script).is_err(), "{script}");
++        assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 9);
++        assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann!");
++    }
++    assert_eq!(
++        engine
++            .eval::<i64>("@users where active do update age += 1")
++            .unwrap(),
++        2
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@users::all do update age -= 1")
++            .unwrap(),
++        3
++    );
++    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 9);
++    assert_eq!(engine.eval::<i64>("@users[43].age").unwrap(), 18);
++    assert_eq!(engine.eval::<i64>("@users[44].age").unwrap(), 11);
++}
++
++#[test]
++fn sqlite_supports_more_than_four_key_components() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (db, _) = runtime.block_on(setup());
++    runtime
++        .block_on(db.execute_unprepared(
++            "CREATE TABLE multi_keys (k1 INTEGER NOT NULL, k2 INTEGER NOT NULL, k3 INTEGER NOT NULL, k4 INTEGER NOT NULL, k5 INTEGER NOT NULL, value INTEGER NOT NULL, PRIMARY KEY (k1, k2, k3, k4, k5));
++             INSERT INTO multi_keys VALUES (1, 2, 3, 4, 5, 10);",
++        ))
++        .unwrap();
++    let mut backend = SeaOrmBackend::new(db).unwrap();
++    backend
++        .register::<multi_keys::Entity>("multi_keys")
++        .unwrap();
++    let engine = engine(Arc::new(backend), 100);
++    assert_eq!(
++        engine
++            .eval::<i64>("@multi_keys[1, 2, 3, 4, 5].value")
++            .unwrap(),
++        10
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@multi_keys[1, 2, 3, 4, 5] do update value += 2")
++            .unwrap(),
++        1
++    );
++    assert_eq!(
++        engine
++            .eval::<i64>("@multi_keys[1, 2, 3, 4, 5].value")
++            .unwrap(),
++        12
++    );
++    let inserted = engine
++        .eval::<Map>("@multi_keys[6, 7, 8, 9, 10] do insert value = 20")
++        .unwrap();
++    assert_eq!(inserted["value"].as_int().unwrap(), 20);
++    assert_eq!(
++        engine
++            .eval::<i64>("@multi_keys[6, 7, 8, 9, 10] do delete")
++            .unwrap(),
++        1
++    );
++    assert!(engine.run("@multi_keys[6, 7, 8, 9, 10]").is_err());
++}
++
++#[test]
++fn sqlite_membership_binds_arrays_and_rejects_nulls() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++    for (script, count) in [
++        ("@users where age in [12, 30]", 2),
++        ("let ages = [12, 30]; @users where age !in ages", 1),
++        ("@users where age in []", 0),
++        ("@users where age !in []", 3),
++        (
++            "let names = [\"Ann\", \"Cal\"]; @users where name in names",
++            2,
++        ),
++        (
++            "let ages = []; for n in 0..500 { ages.push(n); } @users where age in ages",
++            3,
++        ),
++    ] {
++        assert_eq!(
++            engine
++                .eval::<rhai_console::rhai::Array>(script)
++                .unwrap()
++                .len(),
++            count,
++            "{script}"
++        );
++    }
++    for (script, message) in [
++        ("@users where age in [12, ()]", "cannot contain"),
++        (
++            "let ages = [12, ()]; @users where age !in ages",
++            "cannot contain",
++        ),
++        (
++            "let ages = []; for n in 0..501 { ages.push(n); } @users where age in ages",
++            "cannot exceed",
++        ),
++    ] {
++        assert!(
++            engine
++                .eval::<Dynamic>(script)
++                .unwrap_err()
++                .to_string()
++                .contains(message),
++            "{script}"
++        );
++    }
++}
++
++#[test]
++fn sqlite_string_functions_execute_on_columns() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++    for (script, count) in [
++        ("@users where name.starts_with(\"A\")", 1),
++        ("@users where name.ends_with(\"a\")", 1),
++        ("@users where name.trim == \"Ann\"", 1),
++        ("@users where name.substring(1, 2) == \"An\"", 1),
++        ("@users where name.replace(\"A\", \"B\") == \"Bnn\"", 1),
++        ("@users where name.concat(\"!\") == \"Ann!\"", 1),
++        ("@users where name + \"!\" == \"Ann!\"", 1),
++        ("@users where name + \"!\" + \"?\" == \"Ann!?\"", 1),
++        ("@users where email.concat(\"!\") == ()", 2),
++        ("@users where lower(name) == \"ann\"", 1),
++        ("@users where name.len == 3", 3),
++        ("@users where email.ends_with(\"test\")", 1),
++    ] {
++        assert_eq!(
++            engine
++                .eval::<rhai_console::rhai::Array>(script)
++                .unwrap()
++                .len(),
++            count,
++            "{script}"
++        );
++    }
++}
++
++#[test]
++fn sqlite_numeric_functions_in_filters_and_updates() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let db = runtime
++        .block_on(Database::connect("sqlite::memory:"))
++        .unwrap();
++    runtime
++        .block_on(db.execute_unprepared(
++            "CREATE TABLE numbers (id INTEGER PRIMARY KEY, amount REAL);
++             INSERT INTO numbers VALUES (1, 2.45), (2, -2.45), (3, 0), (4, NULL);",
++        ))
++        .unwrap();
++    let math_enabled: i64 = runtime
++        .block_on(db.query_one_raw(Statement::from_string(
++            DatabaseBackend::Sqlite,
++            "SELECT sqlite_compileoption_used('ENABLE_MATH_FUNCTIONS') AS enabled",
++        )))
++        .unwrap()
++        .unwrap()
++        .try_get("", "enabled")
++        .unwrap();
++    let mut backend = SeaOrmBackend::new(db).unwrap();
++    backend.register::<numbers::Entity>("numbers").unwrap();
++    let engine = engine(Arc::new(backend), 100);
++
++    for (script, count) in [
++        ("@numbers where amount.round == 2.0 count", 1),
++        ("@numbers where amount.round(1) == 2.5 count", 1),
++        ("@numbers where round(amount, 1) == -2.5 count", 1),
++        ("@numbers where amount.round(-1) == 2.0 count", 1),
++        ("@numbers where amount.round(id) == 2.5 count", 1),
++        (
++            "let precision = (); @numbers where amount.round(precision) == () count",
++            4,
++        ),
++        ("@numbers where amount.abs == 2.45 count", 2),
++        ("@numbers where sign(amount) == -1 count", 1),
++        ("@numbers where amount.sign == 0 count", 1),
++        ("@numbers where amount.abs + 1.0 > 3.0 count", 2),
++        ("@numbers where (amount ?? 0.0).abs == 0.0 count", 2),
++        ("@numbers where amount.abs == () count", 1),
++    ] {
++        assert_eq!(engine.eval::<i64>(script).unwrap(), count, "{script}");
++    }
++    for (script, count, function) in [
++        ("@numbers where amount.floor == -3.0 count", 1, "FLOOR"),
++        ("@numbers where amount.ceil == -2.0 count", 1, "CEIL"),
++        ("@numbers where amount.ceiling == 3.0 count", 1, "CEIL"),
++        ("@numbers where amount.floor == () count", 1, "FLOOR"),
++    ] {
++        if math_enabled == 1 {
++            assert_eq!(engine.eval::<i64>(script).unwrap(), count, "{script}");
++        } else {
++            let error = engine.eval::<i64>(script).unwrap_err().to_string();
++            assert!(
++                error.contains(&format!("no such function: {function}")),
++                "{error}"
++            );
++        }
++    }
++
++    engine
++        .run("@numbers[2] do update amount = round(abs(amount), 1)")
++        .unwrap();
++    assert_eq!(engine.eval::<f64>("@numbers[2].amount").unwrap(), 2.5);
++    for (script, message) in [
++        (
++            "@numbers[1] do update amount = abs(id == 1)",
++            "numeric operands",
++        ),
++        (
++            "@numbers[1] do update amount = amount.round(1.5)",
++            "round precision requires an integer",
++        ),
++        (
++            "@numbers[1] do update amount = amount.round(amount)",
++            "round precision requires an integer",
++        ),
++    ] {
++        let error = engine.run(script).unwrap_err().to_string();
++        assert!(error.contains(message), "{script}: {error}");
++        assert_eq!(engine.eval::<f64>("@numbers[1].amount").unwrap(), 2.45);
++    }
++}
++
++#[test]
++fn disconnected_pool_returns_an_error_without_panicking() {
++    let mut backend = SeaOrmBackend::new(DatabaseConnection::default()).unwrap();
++    backend.register::<users::Entity>("users").unwrap();
++    let engine = engine(Arc::new(backend), 100);
++    for script in ["@users[42]", "@users[42] do update age = age + 1"] {
++        assert!(engine
++            .eval::<Dynamic>(script)
++            .unwrap_err()
++            .to_string()
++            .contains("disconnected"));
++    }
++}
++
++#[test]
++fn sqlite_mutation_contract_insert_update_and_delete() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++
++    let mut values = Map::new();
++    values.insert("id".into(), Dynamic::from(45_i64));
++    values.insert("name".into(), Dynamic::from("Dee"));
++    values.insert("age".into(), Dynamic::from(25_i64));
++    values.insert("active".into(), Dynamic::from(true));
++    values.insert("email".into(), Dynamic::UNIT);
++    let inserted = backend
++        .mutate(
++            "users",
++            Mutation::Insert {
++                key: Some(vec![Dynamic::from(45_i64)]),
++                values,
++            },
++        )
++        .unwrap();
++    assert!(matches!(inserted, MutationResult::Record(ref record)
++        if record.get("name").is_some_and(|value| value.clone_cast::<String>() == "Dee")));
++
++    let updated = backend
++        .mutate(
++            "users",
++            Mutation::Update {
++                target: Some(rhai_console::db::Read::Key(vec![Dynamic::from(45_i64)])),
++                assignments: vec![Assignment {
++                    field: "age".into(),
++                    op: AssignmentOp::Add,
++                    value: Condition::Value(Dynamic::from(5_i64)),
++                }],
++                all: false,
++            },
++        )
++        .unwrap();
++    assert!(matches!(updated, MutationResult::Count(1)));
++
++    let deleted = backend
++        .mutate(
++            "users",
++            Mutation::Delete {
++                target: Some(rhai_console::db::Read::Key(vec![Dynamic::from(45_i64)])),
++                all: false,
++            },
++        )
++        .unwrap();
++    assert!(matches!(deleted, MutationResult::Count(1)));
++
++    assert!(backend
++        .mutate(
++            "users",
++            Mutation::Update {
++                target: None,
++                assignments: vec![Assignment {
++                    field: "active".into(),
++                    op: AssignmentOp::Set,
++                    value: Condition::Value(Dynamic::from(false)),
++                }],
++                all: false,
++            },
++        )
++        .is_err());
++}
++
++#[test]
++fn sqlite_mutations_reject_ordering_limit_and_offset() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++
++    for selection in [
++        Selection {
++            condition: Condition::Field("active".into()),
++            order: vec![SortKey {
++                field: "age".into(),
++                direction: SortDirection::Desc,
++            }],
++            offset: None,
++            limit: None,
++        },
++        Selection {
++            condition: Condition::Field("active".into()),
++            order: Vec::new(),
++            offset: None,
++            limit: Some(1),
++        },
++        Selection {
++            condition: Condition::Field("active".into()),
++            order: Vec::new(),
++            offset: Some(1),
++            limit: None,
++        },
++    ] {
++        assert!(backend
++            .mutate(
++                "users",
++                Mutation::Delete {
++                    target: Some(Read::Selection(selection)),
++                    all: false,
++                },
++            )
++            .unwrap_err()
++            .to_string()
++            .contains("ordered or limited writes are unsupported"));
++    }
++
++    let records = backend
++        .read("users", Read::Filter(Condition::Field("active".into())), 10)
++        .unwrap();
++    assert!(
++        matches!(records, rhai_console::db::ReadResult::Records(records) if records.len() == 2)
++    );
++}
++
++#[test]
++fn sqlite_reads_with_an_application_pool() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++
++    assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann");
++    assert_eq!(
++        engine
++            .eval::<String>("@orders[\"acme\", 42].status")
++            .unwrap(),
++        "ready"
++    );
++    assert!(engine
++        .eval::<Dynamic>("@users[999]")
++        .unwrap_err()
++        .to_string()
++        .contains("not found"));
++    for script in [
++        "@users[2147483648]",
++        "@users[-2147483649]",
++        "@users[\"42\"]",
++        "@users[()]",
++        "@orders[\"acme\"]",
++        "@orders.acme[42]",
++        "@users",
++        "@users[42,]",
++        "let age = 18; @users where age > 10",
++    ] {
++        assert!(engine.eval::<Dynamic>(script).is_err(), "{script}");
++    }
++    assert!(engine
++        .eval::<Dynamic>("@blobs[1]")
++        .unwrap_err()
++        .to_string()
++        .contains("unsupported SeaORM result type"));
++    let records = engine
++        .eval::<rhai_console::rhai::Array>("let minimum = 17; @users where active && age > minimum")
++        .unwrap();
++    assert_eq!(records.len(), 2);
++    let record = records[0].clone_cast::<Map>();
++    assert!(record.contains_key("name"));
++
++    // A literal unit equality is IS NULL; a captured unit compared to a
++    // column is a bound NULL. Entirely column-free comparisons run in Rhai.
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where email == ()")
++            .unwrap()
++            .len(),
++        2
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("let value = (); @users where email == value")
++            .unwrap()
++            .len(),
++        0
++    );
++    for (script, count) in [
++        ("@users where email != ()", 1),
++        ("@users where () != email", 1),
++        ("let value = (); @users where email != value", 0),
++        (
++            "@users where email != () && email in [\"bea@example.test\"]",
++            1,
++        ),
++    ] {
++        assert_eq!(
++            engine
++                .eval::<rhai_console::rhai::Array>(script)
++                .unwrap()
++                .len(),
++            count,
++            "{script}"
++        );
++    }
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("let a = (); let b = (); @users where a == b")
++            .unwrap()
++            .len(),
++        3
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where (email ?? \"unknown\") == \"unknown\"")
++            .unwrap()
++            .len(),
++        2
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("let value = (); @users where (age ?? value) > 10",)
++            .unwrap()
++            .len(),
++        3
++    );
++    runtime
++        .block_on(async {
++            tokio::time::timeout(std::time::Duration::from_secs(5), db.close()).await
++        })
++        .expect("pool close timed out")
++        .unwrap();
++    assert!(engine.eval::<Dynamic>("@users[42]").is_err());
++}
++
++#[test]
++fn sqlite_filter_cap_errors_instead_of_truncating() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let one = engine(backend.clone(), 1);
++    assert_eq!(
++        one.eval::<rhai_console::rhai::Array>("@users where age == 30")
++            .unwrap()
++            .len(),
++        1
++    );
++    assert!(one
++        .eval::<Dynamic>("@users where active")
++        .unwrap_err()
++        .to_string()
++        .contains("array limit"));
++    let zero = engine(backend, 0);
++    assert!(zero
++        .eval::<rhai_console::rhai::Array>("@users where age == 0")
++        .unwrap()
++        .is_empty());
++    assert!(zero.eval::<Dynamic>("@users where age == 30").is_err());
++}
++
++#[test]
++fn sqlite_default_cap_allows_100_and_rejects_101() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (db, backend) = runtime.block_on(setup());
++    runtime
++        .block_on(db.execute_unprepared(
++            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 101)
++             INSERT INTO users SELECT 1000 + n, 'test', n, 1, NULL FROM seq;",
++        ))
++        .unwrap();
++    let mut engine = Engine::new();
++    db::register(&mut engine, backend).unwrap();
++    // The limit itself succeeds; one additional row must report overflow.
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where age <= 100 && id >= 1000")
++            .unwrap()
++            .len(),
++        100
++    );
++    assert!(engine
++        .eval::<Dynamic>("@users where id >= 1000")
++        .unwrap_err()
++        .to_string()
++        .contains("array limit"));
++}
++
++#[test]
++fn sqlite_string_containment_uses_like_and_escapes_wildcards() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (db, backend) = runtime.block_on(setup());
++    runtime
++        .block_on(db.execute_unprepared(
++            "INSERT INTO users VALUES (50, 'A%_!', 20, 1, NULL), (51, 'AXY!', 20, 1, NULL);",
++        ))
++        .unwrap();
++    let engine = engine(backend, 100);
++    for script in [
++        "@users where \"%\" in name",
++        "@users where \"_\" in name",
++        "@users where name.contains(\"%_!\")",
++        "let needle = \"%\"; @users where needle in name",
++    ] {
++        let records = engine.eval::<rhai_console::rhai::Array>(script).unwrap();
++        assert_eq!(records.len(), 1, "{script}");
++        assert_eq!(records[0].clone_cast::<Map>()["id"].as_int().unwrap(), 50);
++    }
++    // Raw patterns retain both wildcards; substring searches above do not.
++    for (script, count) in [
++        ("@users where name like \"A%_!\"", 2),
++        ("let pattern = \"A%_!\"; @users where name like pattern", 2),
++        ("@users where name like \"An_\" && active", 1),
++        ("@users where !(name like \"A%\")", 2),
++        ("@users where email like \"%\"", 1),
++        ("@users where name like ()", 0),
++        ("let pattern = (); @users where name like pattern", 0),
++        ("@users where name like \"Ann%' OR 1=1 --\"", 0),
++    ] {
++        let records = engine.eval::<rhai_console::rhai::Array>(script).unwrap();
++        assert_eq!(records.len(), count, "{script}");
++    }
++    // SQLite's default LIKE is ASCII case-insensitive, unlike Rhai contains.
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where \"a\" in name")
++            .unwrap()
++            .len(),
++        5
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where \"%\" !in name")
++            .unwrap()
++            .len(),
++        4
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("@users where \"x\" !in email")
++            .unwrap()
++            .len(),
++        0
++    );
++    assert_eq!(
++        engine
++            .eval::<rhai_console::rhai::Array>("let needle = (); @users where needle !in name")
++            .unwrap()
++            .len(),
++        0
++    );
++    assert!(engine
++        .eval::<Dynamic>("@users where name in email")
++        .unwrap_err()
++        .to_string()
++        .contains("captured search value"));
++    for script in [
++        "@users where 42 in name",
++        "@users where \"a\" in age",
++        "@users where name.contains(42)",
++        "@users where name like 42",
++        "@users where age like \"1%\"",
++        "@users where name like email",
++        "@users where name like",
++    ] {
++        assert!(engine.eval::<Dynamic>(script).is_err(), "{script}");
++    }
++}
++
++#[test]
++fn pool_closes_after_the_last_console_is_dropped() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (db, backend) = runtime.block_on(setup());
++    let engine = engine(backend, 100);
++    assert_eq!(engine.eval::<String>("@users[42].name").unwrap(), "Ann");
++    drop(engine);
++    runtime
++        .block_on(async {
++            tokio::time::timeout(std::time::Duration::from_secs(5), db.close()).await
++        })
++        .expect("pool close timed out")
++        .unwrap();
++}
++
++#[test]
++fn console_script_uses_the_registered_pool() {
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    let (_db, backend) = runtime.block_on(setup());
++    let mut script = tempfile::Builder::new().suffix(".rhai").tempfile().unwrap();
++    writeln!(
++        script,
++        "if @users[42].name != \"Ann\" {{ throw \"lookup failed\"; }}"
++    )
++    .unwrap();
++    writeln!(
++        script,
++        "if (@users where active).len() != 2 {{ throw \"filter failed\"; }}"
++    )
++    .unwrap();
++    rhai_console::Console::new(())
++        .with_db(backend)
++        .run_with_args(vec![script.path().to_string_lossy().into_owned()])
++        .unwrap();
++}
++
++#[tokio::test(flavor = "current_thread")]
++async fn sqlite_pool_works_from_a_blocking_console_thread() {
++    let (_db, backend) = setup().await;
++    // The runtime remains free to drive the application pool while Rhai blocks.
++    let result = tokio::task::spawn_blocking(move || {
++        let engine = engine(backend, 100);
++        engine.eval::<String>("@users[42].name")
++    })
++    .await
++    .unwrap()
++    .unwrap();
++    assert_eq!(result, "Ann");
++}

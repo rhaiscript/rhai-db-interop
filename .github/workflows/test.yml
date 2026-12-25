@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly run so new RustSec advisories surface even when the code is quiet
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  database:
+    name: Database tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: rhai_test
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: rhai_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rhai_test -d rhai_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-password
+          MYSQL_DATABASE: rhai_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pci-only-password"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RHAI_TEST_POSTGRES_URL: postgres://rhai_test:ci-only-password@localhost:5432/rhai_test
+      RHAI_TEST_MYSQL_URL: mysql://root:ci-only-password@127.0.0.1:3306/rhai_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Diesel's MySQL driver links the client library.
+      - run: sudo apt-get update && sudo apt-get install -y libmysqlclient-dev
+      - run: cargo test --locked --test db
+      # The shared-pool regression and its diagnostic control are run separately.
+      - run: cargo test --locked --features db-sea-orm,db-sqlite,db-postgres,db-mysql --test db -- --include-ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+      - run: cargo test --locked --features db-sqlx,db-sqlite,db-postgres,db-mysql --test db -- --include-ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+      - run: cargo test --locked --features db-diesel,db-sqlite,db-postgres,db-mysql --test db -- --include-ignored --skip postgres_shared_pool_concurrency --skip postgres_pool_cross_runtime_control --test-threads=1
+      - run: cargo clippy --locked --features db-diesel,db-sqlite,db-postgres,db-mysql --lib --test db -- -D warnings
+      - run: cargo clippy --locked --features db-sea-orm,db-sqlite,db-postgres,db-mysql --lib --test db -- -D warnings
+      - run: cargo clippy --locked --features db-sqlx,db-sqlite,db-postgres,db-mysql --lib --test db -- -D warnings
+
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  audit:
+    name: Security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
