@@ -30,7 +30,7 @@ of each other and SeaORM; REST is a separate slice.
 
 ## Decision — multi-column ordering syntax
 
-Ordering supports up to 32 keys, for example `order name asc, age desc` or
+Ordering supports any number of keys, for example `order name asc, age desc` or
 `order +name, -age`. Bare fields sort ascending. For each field, `+`/`-` and
 `asc`/`desc` are alternatives and cannot be combined. Duplicate or unknown
 fields are rejected before the backend read. Computed sort expressions are not
@@ -123,15 +123,15 @@ handoff with progress and newly agreed decisions after each slice.
   `Assignment::value` is now a `Condition`, not a `Dynamic`; custom backend
   implementers must translate symbolic expressions as well as captured values.
   `AssignmentOp::Rem` was added; backends must handle or explicitly reject it.
-- The combined `@` grammar (`src/database.ungram`, generated into a
-  ~293 KB `database.generated`) implements: keyed lookups (`@m[k]`, `@m.name`),
+- The combined `@` grammar (`src/database.ungram`, generated into an
+  approximately 93 KB `database.generated`) implements: keyed lookups (`@m[k]`, `@m.name`),
   `where` filters, `::all`, the read shorthand without `::all` when an
-  `order`/`offset`/shape clause follows, `order` (up to 32 keys), `offset`,
+  `order`/`offset`/shape clause follows, `order` (unbounded keys), `offset`,
   `first`, `last`, `limit n`, `tail n`, `count`, `exists`, drafts
   (`@m::new`, `@m::new => map`), `do insert`, `do update`, and `do delete`
-  (key, filter, and `::all` targets; patch with `=>` or up to 64 inline
-  assignments). Updates also support `+=`, `-=`, `*=`, `/=`, and `%=`.
-  Composite keys are limited to 16 components.
+  (key, filter, and `::all` targets; patch with `=>` or unbounded inline
+  assignments). Updates also support `+=`, `-=`, `*=`, `/=`, and `%=`. The
+  grammar and model metadata accept unbounded key lists.
   `first`/`last`/`count`/etc. are positional and remain usable as variable or
   field names.
 - The adapter supports basic scalar result fields, comparisons, boolean
@@ -215,10 +215,12 @@ not evidence that Phase 2 or the SeaORM vertical slice is complete.
 
 The agreed key and command syntax is below. Rhai permits only one parser per
 starting keyword, so extend the combined `@` grammar rather than registering
-another parser. The graph-based generator avoids the old exponential path
-expansion. By user decision, the current grammar supports 16 key components,
-32 sort keys and 64 inline assignments; repetitions remain bounded. `@>` is
-implemented for transactions; `@@`/`@(q)` are implemented (Phase 6).
+another parser. The updated graph-based generator supports unbounded
+repetitions without old exponential path expansion; key lists, sort keys,
+relation names and inline assignments are unbounded in both grammar and model
+metadata. Adapters add no key-count cap; SeaORM 2.x's derived composite-key
+types themselves support at most 12 fields. `@>` is implemented for transactions;
+`@@`/`@(q)` are implemented (Phase 6).
 
 The remaining syntax is intended design, **not yet a validated formal
 grammar**.
@@ -237,9 +239,9 @@ grammar**.
 ```
 
 - `.name` supplies one literal string key and errors for composite keys.
-- Brackets contain key expressions in declared primary-key order, shown by
-  `describe`; bare names inside them are Rhai variables. Support up to 16 key
-  components.
+- Brackets contain one or more key expressions in declared primary-key order,
+  shown by `describe`; bare names inside them are Rhai variables. Their count
+  must match the model key.
 - Partial or mistyped keys are errors, never filters. Subsequent access is
   ordinary Rhai: `@orders.acme[42]` means `(@orders.acme)[42]`, not a
   two-component key.
@@ -894,7 +896,8 @@ Design notes:
   at the array limit per parent record with an error on overflow (checked after
   the batch load, so the rows are loaded first); no per-relation `limit`
   syntax; `with` is allowed on keyed reads and `first`/`last`/`limit`/`tail`,
-  rejected with `count`/`exists` and writes. Names are unique, at most 8.
+  rejected with `count`/`exists` and writes. Names are unique; the grammar
+  imposes no count limit.
 - Implementation: `Read::With { read, relations, max_related }` wraps the
   parent read (the parser sets `max_related` to the array limit). SeaORM
   registers relations with `register_has_many::<E, R>(model, name)` and
@@ -1014,15 +1017,28 @@ line editor (key-based completion, history), wiring into the `rhai-console` host
 
 ## Generator and validation notes
 
-`src/database.generated` is about 298 KB with the graph-based generator.
-The graph-based generator at Rhai commit `f1bfe3bc` reproduces the checked-in
-output; a newer generator with `$raw$` support produces different output.
-Use a matching generator version and regenerate after any `.ungram` change. The `@` handler registration order in
-`src/lib.rs` must match the first seventeen grammar rules. The remaining
+`src/database.generated` is about 93 KB with the updated generator, which
+supports unbounded repetitions, emits smaller source, and reports choice
+branches with numeric indices. The DB grammar uses `,+` separated repetitions for
+key lists, sort fields, relation names, and inline assignments; model metadata
+has no crate-imposed key-count limit. SeaORM 2.x itself limits derived composite
+primary-key types to 12 fields. Regenerate after any `.ungram` change.
+The `@` handler registration order in
+`src/lib.rs` must match the first nineteen grammar rules. The remaining
 rules are reusable helpers, whose separate registrations are not installed.
-The generator requires every helper to start with a literal and uses an acyclic
-graph rather than enumerating complete paths. It still requires finite bounds
-and has graph and lookahead resource limits.
+The generator requires every helper to start with a literal and uses a graph
+rather than enumerating complete paths.
+
+The separated-repeat and key-cap removal slice passed the backend-neutral and
+all three adapter SQLite tests except the pre-existing
+`repl_evaluates_lines_in_one_scope_and_handles_commands` help-text assertion
+mismatch. SQLx and Diesel tests cover 20-component SQLite keys. Against local
+PostgreSQL 18, all 15 Diesel tests passed; SeaORM passed 15 of 17 and SQLx 14
+of 15, with failures confined to the previously ignored cross-runtime
+shared-pool diagnostics. The SQLite and PostgreSQL UUID/decimal and big-decimal
+tests passed for all adapters except the known SeaORM SQLite big-decimal
+conversion failure. MySQL was unavailable. Generator `--check` and formatting
+checks passed.
 Order keys use grammar alternatives for signed identifiers and identifiers
 with optional `asc`/`desc`. Rhai may interpret trailing arithmetic as an
 operation on the completed query result; alternatives mixing sign tokens with

@@ -809,7 +809,7 @@ impl SeaOrmBackend {
     /// Register an application entity under its script-facing model name.
     ///
     /// Key order and field metadata come from the entity. Duplicate names and
-    /// entities with no key or more than 16 key components are rejected.
+    /// entities with no key are rejected.
     pub fn register<E>(&mut self, name: impl Into<String>) -> Result<(), String>
     where
         E: EntityTrait + Send + Sync + 'static,
@@ -822,10 +822,8 @@ impl SeaOrmBackend {
         }
         let entity = Entity::<E>::new();
         let metadata = entity.metadata();
-        if metadata.key_fields.is_empty() || metadata.key_fields.len() > 16 {
-            return Err(format!(
-                "model `{name}` must have between 1 and 16 key fields"
-            ));
+        if metadata.key_fields.is_empty() {
+            return Err(format!("model `{name}` must have at least one key field"));
         }
         self.models.insert(name, Arc::new(entity));
         Ok(())

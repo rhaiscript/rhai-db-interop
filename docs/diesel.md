@@ -37,7 +37,7 @@ let users = DieselTable::new("users")
 | `.has_default()` | database supplies a default on insert |
 | `.generated()` | database generates the value |
 
-Composite keys: `.primary_key(["account", "id"])`. 1–16 key columns required.
+Composite keys: `.primary_key(["account", "id"])`. At least one key column is required.
 
 ## 3. Register
 

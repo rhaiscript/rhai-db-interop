@@ -25,14 +25,14 @@ The crate itself (no feature flags) provides the backend-neutral syntax. An appl
 | Rule | Detail |
 |---|---|
 | Result shape | Keyed lookup: a map or an error. Filtered read: array of maps. A bare `@users` is invalid |
-| Keys | `.alice` is a literal string and needs a single-field key. Brackets take up to 16 non-null expressions in declared key order |
+| Keys | `.alice` is a literal string and needs a single-field key. Brackets accept any number of non-null expressions in declared key order; the count must match the model key. No crate-imposed key-count limit; database limits still apply |
 | Row cap | 100 by default (`register_with_limit` changes it). Exceeding it is an error, never a truncation. Applies to explicit `limit` too |
 | Default order | Primary-key order. Explicit ordering uses keys as tie-breakers |
-| Order fields | Up to 32; `+`/`-` or `asc`/`desc` per field, not both; bare fields ascend; no expressions |
+| Order fields | No grammar count limit; `+`/`-` or `asc`/`desc` per field, not both; bare fields ascend; no expressions |
 | `::all` | Required for unfiltered writes. Literal `where true` (including `(true)`) is rejected for reads and writes |
 | Standalone filter names | Must be database columns, not Rhai variables or constants. Variables can still supply values (`where age > minimum`) |
 | Explicit tautologies | `where cond == true` is allowed and can match every row |
-| `with` (SeaORM only) | `with a, b` (up to 8, no duplicates) follows `order` and precedes `offset`/shape. Allowed on keyed, filtered and `first`/`last`/`limit`/`tail` reads; rejected with `count`/`exists` and writes. Each record gains one key per relation: an array of maps (has-many) or a map/`()` (has-one, belongs-to). More than the row cap of related rows for one parent is an error. Unknown relations error; SQLx and Diesel reject `with` |
+| `with` (SeaORM only) | `with a, b` (no duplicates, no grammar count limit) follows `order` and precedes `offset`/shape. Allowed on keyed, filtered and `first`/`last`/`limit`/`tail` reads; rejected with `count`/`exists` and writes. Each record gains one key per relation: an array of maps (has-many) or a map/`()` (has-one, belongs-to). More than the row cap of related rows for one parent is an error. Unknown relations error; SQLx and Diesel reject `with` |
 | Lazy relations | `@@model where f` / `@@model::all` (+ optional `order`, `offset`) returns an immutable `Relation` with parameter values captured at construction; no query runs. `@(q) [where] [order] [with] [offset] [shape]` extends and runs it: `where` is ANDed with the relation's filter, `order`/`offset` may be set only once in total. Read-only (no write body), keyed lookups unsupported, bound to the registration that built it. Works on all adapters |
 
 An operator following an order field can instead parse as a Rhai operation on the query result, so
@@ -43,7 +43,7 @@ the read may run before that operation succeeds or fails.
 | Rule | Detail |
 |---|---|
 | Keyed insert | Must not also provide a key field in its assignments or patch |
-| Assignments | Up to 64 inline per insert/update |
+| Assignments | No grammar count limit for inline insert/update assignments |
 | Compound operators | `+= -= *= /= %=` execute atomically in the database |
 | Ordering | Not allowed before a write (no `order`, `offset`, `limit`) |
 | Unsupported result fields | SeaORM rejects inserts before writing. Other failures while fetching or converting the inserted record can still occur after commit |

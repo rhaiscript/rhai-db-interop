@@ -100,9 +100,9 @@ impl SqlTable {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.key.is_empty() || self.key.len() > 16 {
+        if self.key.is_empty() {
             return Err(format!(
-                "table `{}` must have between 1 and 16 key fields",
+                "table `{}` must have at least one key field",
                 self.table
             ));
         }

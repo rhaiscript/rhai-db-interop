@@ -196,6 +196,60 @@ fn model_names_support_host_completion_without_querying_tables() {
 }
 
 #[test]
+fn table_registration_accepts_unbounded_key_metadata() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let db = runtime
+        .block_on(Database::connect("sqlite::memory:"))
+        .unwrap();
+    let keys: Vec<_> = (0..20).map(|index| format!("key{index}")).collect();
+    let columns = keys
+        .iter()
+        .map(|key| format!("{key} INTEGER NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = vec!["1"; keys.len()].join(", ");
+    runtime
+        .block_on(db.execute_unprepared(&format!(
+            "CREATE TABLE wide ({columns}, payload INTEGER NOT NULL, PRIMARY KEY ({})); INSERT INTO wide VALUES ({values}, 2);",
+            keys.join(", ")
+        )))
+        .unwrap();
+    let mut backend = new_backend(db).unwrap();
+    let mut table = SqlxTable::new("wide");
+    for key in &keys {
+        table = table.column(key, ColumnType::Integer);
+    }
+    table = table.column("payload", ColumnType::Integer);
+    backend.register("wide", table.primary_key(&keys)).unwrap();
+    assert_eq!(backend.model("wide").unwrap().key_fields.len(), 20);
+    let engine = engine(Arc::new(backend), 100);
+    assert_eq!(
+        engine
+            .eval::<i64>(&format!("@wide[{values}].payload"))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>(&format!("@wide[{values}] do update payload += 1"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>(&format!("@wide[{values}].payload"))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>(&format!("@wide[{values}] do delete"))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn sqlite_console_transactions_span_evaluations_and_roll_back_on_drop() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let backend = runtime.block_on(transaction_backend());

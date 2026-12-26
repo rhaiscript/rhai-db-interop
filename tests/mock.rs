@@ -19,7 +19,7 @@ impl Backend for TestBackend {
         let keys: Vec<String> = match name {
             "users" => vec!["id".into()],
             "orders" => vec!["account".into(), "id".into()],
-            "wide" => (0..16).map(|i| format!("key{i}")).collect(),
+            "wide" => (0..20).map(|i| format!("key{i}")).collect(),
             _ => return Err(format!("unknown model `{name}`").into()),
         };
         let mut fields: Vec<_> = [
@@ -50,7 +50,7 @@ impl Backend for TestBackend {
                 name: name.clone(),
                 field_type: FieldType::Integer,
             }));
-            fields.extend((0..64).map(|i| Field {
+            fields.extend((0..70).map(|i| Field {
                 name: format!("field{i}"),
                 field_type: FieldType::Integer,
             }));
@@ -353,10 +353,10 @@ fn mutation_guard_allows_selected_writes_and_is_registration_scoped() {
 }
 
 #[test]
-fn expanded_grammar_preserves_captures_and_limits() {
+fn expanded_grammar_preserves_captures_with_unbounded_repeats() {
     let (engine, backend) = setup();
     let operators = ["=", "+=", "-=", "*=", "/=", "%="];
-    let assignments = (0..64)
+    let assignments = (0..70)
         .map(|index| {
             format!(
                 "field{index} {} {index}",
@@ -365,11 +365,11 @@ fn expanded_grammar_preserves_captures_and_limits() {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let keys = (0..16)
+    let keys = (0..20)
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let order = (0..32)
+    let order = (0..35)
         .map(|i| match i % 4 {
             0 => format!("field{i} desc"),
             1 => format!("+field{i}"),
@@ -389,7 +389,7 @@ fn expanded_grammar_preserves_captures_and_limits() {
         let Mutation::Update { assignments, .. } = mutation else {
             panic!("expected update");
         };
-        assert_eq!(assignments.len(), 64);
+        assert_eq!(assignments.len(), 70);
         for (index, assignment) in assignments.iter().enumerate() {
             assert_eq!(assignment.field, format!("field{index}"));
             assert!(matches!(
@@ -414,8 +414,8 @@ fn expanded_grammar_preserves_captures_and_limits() {
     let Read::Selection(selection) = &requests[0].1 else {
         panic!("expected selection");
     };
-    assert_eq!(selection.order.len(), 48);
-    for (index, key) in selection.order[..32].iter().enumerate() {
+    assert_eq!(selection.order.len(), 55);
+    for (index, key) in selection.order[..35].iter().enumerate() {
         assert_eq!(key.field, format!("field{index}"));
         assert_eq!(
             key.direction,
@@ -427,7 +427,7 @@ fn expanded_grammar_preserves_captures_and_limits() {
         );
     }
     drop(requests);
-    let insert = (0..64)
+    let insert = (0..70)
         .map(|i| format!("field{i} = {i}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -438,22 +438,44 @@ fn expanded_grammar_preserves_captures_and_limits() {
     let Mutation::Insert { values, .. } = &mutations[3] else {
         panic!("expected insert");
     };
-    for i in 0..64 {
+    for i in 0..70 {
         assert_eq!(values[format!("field{i}").as_str()].as_int().unwrap(), i);
     }
     drop(mutations);
-    assert!(engine.compile(format!("@wide[{keys}, 16]")).is_err());
+    assert!(engine.compile(format!("@wide[{keys}, 16]")).is_ok());
     assert!(engine
-        .compile(format!("@wide::all order {order}, field32"))
-        .is_err());
+        .compile(format!("@wide::all order {order}, field35"))
+        .is_ok());
     assert!(engine
-        .compile(format!("@wide::all do update {assignments}, field64 = 64"))
-        .is_err());
+        .compile(format!("@wide::all do update {assignments}, field0 = 64"))
+        .is_ok());
     assert!(engine
-        .compile(format!("@wide do insert {insert}, field64 = 64"))
-        .is_err());
+        .compile(format!("@wide do insert {insert}, field0 = 64"))
+        .is_ok());
+    assert!(engine
+        .compile("@users::all with a, b, c, d, e, f, g, h, i")
+        .is_ok());
     assert!(engine.compile("@users do insert age += 2").is_err());
     assert_eq!(engine.eval::<i64>("let x = 1; x += 2; x").unwrap(), 3);
+}
+
+#[test]
+fn separated_lists_require_items_and_reject_trailing_commas() {
+    let (engine, _) = setup();
+    for script in [
+        "@users[]",
+        "@users[42,]",
+        "@users::all order",
+        "@users::all order age,",
+        "@users::all with",
+        "@users::all with posts,",
+        "@users do insert",
+        "@users do insert age = 1,",
+        "@users::all do update",
+        "@users::all do update age = 1,",
+    ] {
+        assert!(engine.compile(script).is_err(), "{script}");
+    }
 }
 
 #[test]
@@ -720,17 +742,14 @@ fn invalid_mutation_keys_and_key_collisions_do_not_reach_backend() {
 }
 
 #[test]
-fn supports_up_to_16_key_components() {
+fn key_grammar_and_runtime_metadata_support_unbounded_key_counts() {
     let (engine, backend) = setup();
-    let keys = ["1"; 16].join(", ");
+    let keys = ["1"; 20].join(", ");
     let _ = engine.eval::<Dynamic>(&format!("@wide[{keys}]")).unwrap();
     let Read::Key(key) = &backend.requests.lock().unwrap()[0].1 else {
         panic!("expected key");
     };
-    assert_eq!(key.len(), 16);
-    assert!(engine
-        .eval::<Dynamic>(&format!("@wide[{keys}, 1]"))
-        .is_err());
+    assert_eq!(key.len(), 20);
 }
 
 #[test]

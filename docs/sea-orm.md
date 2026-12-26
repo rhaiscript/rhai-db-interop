@@ -54,7 +54,8 @@ db::register(&mut engine, Arc::new(backend))?;
 ```
 
 - The first argument is the script-facing name; duplicates are rejected.
-- Entities need 1–16 key fields.
+- Entities need at least one key field. The adapter adds no key-count cap, but SeaORM 2.x's
+  derived composite-key type supports at most 12 fields.
 - Relations for `with` are registered after both entities, using SeaORM's `Related` impls and
   batch loaders:
 

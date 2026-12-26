@@ -1576,12 +1576,12 @@ fn mutation_assignments(
         assignments.push(Assignment {
             field: name.to_owned(),
             op: match operator.choice {
-                "alt_0" => AssignmentOp::Set,
-                "alt_1" => AssignmentOp::Add,
-                "alt_2" => AssignmentOp::Sub,
-                "alt_3" => AssignmentOp::Mul,
-                "alt_4" => AssignmentOp::Div,
-                "alt_5" => AssignmentOp::Rem,
+                Some(0) => AssignmentOp::Set,
+                Some(1) => AssignmentOp::Add,
+                Some(2) => AssignmentOp::Sub,
+                Some(3) => AssignmentOp::Mul,
+                Some(4) => AssignmentOp::Div,
+                Some(5) => AssignmentOp::Rem,
                 _ => return Err("invalid assignment operator".into()),
             },
             value: expression::translate(context, value, metadata)?,

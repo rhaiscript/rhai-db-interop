@@ -43,7 +43,7 @@ Modifiers apply to the most recently added column:
 | `.has_default()` | database supplies a default on insert |
 | `.generated()` | database generates the value |
 
-A table needs 1–16 key columns, all of which must be declared columns.
+A table needs at least one key column, and all key columns must be declared columns. There is no crate-imposed key-count limit.
 
 ## 3. Register
 

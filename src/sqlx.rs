@@ -663,8 +663,8 @@ impl SqlxBackend {
 
     /// Register a table under its script-facing model name.
     ///
-    /// Duplicate names, unknown or duplicate fields, and tables with no key or
-    /// more than 16 key components are rejected.
+    /// Duplicate names, unknown or duplicate fields, and tables with no key
+    /// are rejected.
     pub fn register(&mut self, name: impl Into<String>, table: SqlxTable) -> Result<(), String> {
         let name = name.into();
         if self.tables.contains_key(&name) {
