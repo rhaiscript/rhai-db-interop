@@ -44,6 +44,7 @@ pub mod sqlx;
     clippy::needless_return,
     clippy::too_many_arguments,
     clippy::type_complexity,
+    clippy::unnecessary_map_or,
     dead_code,
     non_snake_case
 )]
