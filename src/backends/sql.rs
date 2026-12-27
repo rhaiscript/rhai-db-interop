@@ -13,7 +13,7 @@ use sea_query::{
     Query as SqlQuery, Value,
 };
 
-use super::{Condition, DateUnit, FieldType, Function, Operator};
+use crate::{Condition, DateUnit, FieldType, Function, Operator};
 
 /// The SQL dialect a request is generated for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -351,7 +351,7 @@ pub(crate) fn expression(
             Ok(case.into())
         }
         Condition::In { value, values } => {
-            if values.len() > super::MAX_MEMBERSHIP_VALUES {
+            if values.len() > crate::MAX_MEMBERSHIP_VALUES {
                 return Err("database membership list is too large".into());
             }
             if values.iter().any(Dynamic::is_unit) {

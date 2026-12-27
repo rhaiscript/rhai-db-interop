@@ -232,10 +232,10 @@ engine. No general non-DB implementation is installed.
 
 ## 11. Grammar
 
-The grammar is `src/database.ungram`; `src/database.generated` is generated from it. Regenerate or
+The grammar is `src/database.ungram`; `src/database.generated.rs` is generated from it. Regenerate or
 check with the graph-based `rhai-syntax-gen`:
 
 ```sh
-rhai-syntax-gen --grammar src/database.ungram --output src/database.generated          # write
-rhai-syntax-gen --grammar src/database.ungram --output src/database.generated --check  # verify
+rhai-syntax-gen --grammar src/database.ungram --output src/database.generated.rs          # write
+rhai-syntax-gen --grammar src/database.ungram --output src/database.generated.rs --check  # verify
 ```

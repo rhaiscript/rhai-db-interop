@@ -316,7 +316,6 @@ fn eval_syntax<'a>(
 // index GRAPH. An instruction describes grammar structure, not a Rhai
 // expression: marker inputs are still parsed entirely by Rhai.
 
-#[allow(dead_code)]
 #[derive(Debug)]
 enum Instruction<Text, Edges> {
     /// Ask Rhai for a token or marker from the token table, then advance.
@@ -377,23 +376,6 @@ enum Instruction<Text, Edges> {
         /// Index into the generated rule/handler table.
         owner: usize,
     },
-}
-
-impl<Text, Edges: AsRef<[usize]>> Instruction<Text, Edges> {
-    /// State-independent, non-consuming edges. Repeat edges also consume no
-    /// segment, but require a counter stack and are handled by each interpreter.
-    fn epsilon(&self) -> Option<&[usize]> {
-        match self {
-            Self::Fork { children } => Some(children.as_ref()),
-            Self::Open { next } | Self::Close { next, .. } | Self::Branch { next, .. } => {
-                Some(core::slice::from_ref(next))
-            }
-            Self::Token { .. }
-            | Self::Accept { .. }
-            | Self::RepeatStart { .. }
-            | Self::RepeatEnd { .. } => None,
-        }
-    }
 }
 
 fn marker(token: &str) -> bool {
@@ -522,6 +504,8 @@ struct Cursor {
     matched: Match,
 }
 
+type SyntaxParserResult = Result<Option<ImmutableString>, ParseError>;
+
 fn syntax_error(token: &str, message: impl Into<String>) -> ParseError {
     LexError::ImproperSymbol(token.into(), message.into()).into_err(Position::NONE)
 }
@@ -600,7 +584,12 @@ fn close(mut pending: Vec<Cursor>) -> Result<Vec<Cursor>, ParseError> {
             } => {
                 // Reserve the repeat's choice before its inner choices. The
                 // count is known only at exit, but branch order is entry order.
-                let slot = if cursor.matched.record && max.map_or(true, |max| max > min.max(1)) {
+                let slot = if cursor.matched.record
+                    && (match max {
+                        Some(max) => max > min.max(1),
+                        None => true,
+                    })
+                {
                     let slot = cursor.matched.branches.len();
                     cursor.matched.branches.push(SyntaxBranch {
                         label,
@@ -666,7 +655,11 @@ fn close(mut pending: Vec<Cursor>) -> Result<Vec<Cursor>, ParseError> {
                     exit.node = next;
                     pending.push(exit);
                 }
-                if max.map_or(true, |max| count < max) {
+                let can_repeat = match max {
+                    Some(max) => count < max,
+                    None => true,
+                };
+                if can_repeat {
                     cursor.node = next_iteration;
                     pending.push(cursor);
                 }
@@ -674,28 +667,6 @@ fn close(mut pending: Vec<Cursor>) -> Result<Vec<Cursor>, ParseError> {
         }
     }
     Ok(frontier)
-}
-
-fn advance(
-    frontier: Vec<Cursor>,
-    token: usize,
-    raw: Option<&str>,
-) -> Result<Vec<Cursor>, ParseError> {
-    let mut pending = Vec::new();
-    for mut cursor in frontier {
-        if let Instruction::Token {
-            token: expected,
-            next,
-        } = GRAPH[cursor.node]
-        {
-            if expected == token {
-                cursor.matched.consume(token, raw)?;
-                cursor.node = next;
-                pending.push(cursor);
-            }
-        }
-    }
-    close(pending)
 }
 
 fn matching(
@@ -727,10 +698,10 @@ fn matching(
                 // Grammar validation excludes ambiguous literal/marker cases.
                 let matches = expected == symbol.as_str()
                     || (expected == "$ident$"
-                        && symbol
-                            .chars()
-                            .next()
-                            .map_or(false, |ch| ch == '_' || ch.is_alphabetic()));
+                        && matches!(
+                            symbol.chars().next(),
+                            Some(ch) if ch == '_' || ch.is_alphabetic()
+                        ));
                 if matches {
                     cursor.matched.consume(token, None)?;
                     cursor.node = next;
@@ -741,24 +712,6 @@ fn matching(
         frontier = close(pending)?;
     }
     Ok(frontier)
-}
-
-fn select(frontier: &[Cursor], lookahead: &str) -> Option<usize> {
-    // Select a Rhai parse operation, not a single grammar route. All routes
-    // requesting that operation remain eligible on the next prefix replay.
-    let mut fallback = None;
-    for cursor in frontier {
-        if let Instruction::Token { token, .. } = GRAPH[cursor.node] {
-            match TOKENS[token] {
-                "$block$" if lookahead == "{" => return Some(token),
-                "$block$" if fallback.is_none() => fallback = Some(token),
-                "$ident$" | "$expr$" => fallback = Some(token),
-                literal if !marker(literal) && literal == lookahead => return Some(token),
-                _ => {}
-            }
-        }
-    }
-    fallback
 }
 
 fn finish(frontier: Vec<Cursor>, keyword: &str) -> Result<Dynamic, ParseError> {
@@ -774,116 +727,6 @@ fn finish(frontier: Vec<Cursor>, keyword: &str) -> Result<Dynamic, ParseError> {
         keyword,
         format!("unexpected token in `{keyword}` syntax"),
     ))
-}
-
-fn syntax_parser(
-    engine: &mut Engine,
-    keyword: &'static str,
-    roots: &'static [usize],
-) -> Result<
-    impl Fn(&[ImmutableString], &str, &mut Dynamic) -> Result<Option<ImmutableString>, ParseError>,
-    ParseError,
-> {
-    let tokens: Vec<_> = TOKENS
-        .iter()
-        .map(|&token| engine.get_interned_string(token))
-        .collect();
-    Ok(
-        move |symbols: &[ImmutableString], lookahead: &str, state: &mut Dynamic| {
-            // This deliberately trades persistent trace machinery for O(n^2)
-            // prefix work. n counts custom-syntax segments, not expression
-            // tokens. Unbounded grammars opt into this cost for long clauses.
-            let frontier = matching(roots, symbols, false)?;
-            if let Some(token) = select(&frontier, lookahead) {
-                return Ok(Some(tokens[token].clone()));
-            }
-            // Only acceptance reconstructs captures. The final state contains
-            // no frontier/counters; eval_syntax reads records, not the graph.
-            *state = finish(matching(roots, symbols, true)?, keyword)?;
-            Ok(None)
-        },
-    )
-}
-
-/// Incremental state for `$raw$` parsing, whose callback must not be replayed.
-#[derive(Clone)]
-struct RawProgress {
-    /// Reachable graph positions after the most recently consumed segment.
-    frontier: Vec<Cursor>,
-    /// Active raw token and its accumulated text, if character mode is active.
-    active: Option<(usize, String)>,
-}
-
-fn syntax_raw_parser(
-    engine: &mut Engine,
-    keyword: &'static str,
-    roots: &'static [usize],
-    raw: impl Fn(&mut String, char) -> bool,
-) -> Result<
-    impl Fn(&[ImmutableString], &mut Dynamic) -> Result<Option<ImmutableString>, ParseError>,
-    ParseError,
-> {
-    let tokens: Vec<_> = TOKENS
-        .iter()
-        .map(|&token| engine.get_interned_string(token))
-        .collect();
-    Ok(move |symbols: &[ImmutableString], state: &mut Dynamic| {
-        if state.is_unit() {
-            *state = Dynamic::from(RawProgress {
-                frontier: matching(roots, symbols, true)?,
-                active: None,
-            });
-        }
-        let mut progress = state
-            .write_lock::<RawProgress>()
-            .ok_or_else(|| syntax_error(keyword, "invalid raw parser state"))?;
-        if let Some((token, mut text)) = progress.active.take() {
-            let mut chars = symbols
-                .last()
-                .ok_or_else(|| syntax_error(keyword, "missing raw character"))?
-                .chars();
-            let ch = chars.next().ok_or_else(|| {
-                syntax_error(
-                    keyword,
-                    format!("unterminated raw text in `{keyword}` syntax"),
-                )
-            })?;
-            if chars.next().is_some() {
-                return Err(syntax_error(keyword, "invalid raw character"));
-            }
-            if raw(&mut text, ch) {
-                progress.active = Some((token, text));
-                return Ok(Some(tokens[token].clone()));
-            }
-            // The terminating character was consumed by Rhai. The callback
-            // decides whether it belongs in text; never replay it or the
-            // preceding characters when returning to token-mode parsing.
-            progress.frontier =
-                advance(core::mem::take(&mut progress.frontier), token, Some(&text))?;
-        }
-        if let Some(token) = progress
-            .frontier
-            .iter()
-            .find_map(|cursor| match GRAPH[cursor.node] {
-                Instruction::Token { token, .. } => Some(token),
-                _ => None,
-            })
-        {
-            if TOKENS[token] == "$raw$" {
-                progress.active = Some((token, String::new()));
-            } else {
-                // Advance before asking Rhai to consume the literal/marker.
-                // The next callback occurs only after successful consumption;
-                // on failure Rhai discards this unfinished syntax entirely.
-                progress.frontier = advance(core::mem::take(&mut progress.frontier), token, None)?;
-            }
-            return Ok(Some(tokens[token].clone()));
-        }
-        let finalized = finish(core::mem::take(&mut progress.frontier), keyword)?;
-        drop(progress);
-        *state = finalized;
-        Ok(None)
-    })
 }
 
 const TOKENS: &[&str] = &["$ident$", ",", "with", ".", "]", "$expr$", "[", "@", "first", "last", "limit", "tail", "count", "exists", "offset", "+", "-", "asc", "desc", "order", "where", "all", "::", "=>", "new", "=", "insert", "do", "+=", "-=", "*=", "/=", "%=", "update", "delete", "describe", "begin", ">", "commit", "rollback", "$block$", "transaction", ")", "("];
@@ -1751,6 +1594,52 @@ Branch { label: "op", choice: 5, next: 854 },
 Fork { children: &[845, 847, 849, 851, 853, 855] },
 ]
 };
+fn select(frontier: &[Cursor], lookahead: &str) -> Option<usize> {
+    // Select a Rhai parse operation, not a single grammar route. All routes
+    // requesting that operation remain eligible on the next prefix replay.
+    let mut fallback = None;
+    for cursor in frontier {
+        if let Instruction::Token { token, .. } = GRAPH[cursor.node] {
+            match TOKENS[token] {
+                "$block$" if lookahead == "{" => return Some(token),
+                "$block$" if fallback.is_none() => fallback = Some(token),
+                "$ident$" | "$expr$" => fallback = Some(token),
+                literal if !marker(literal) && literal == lookahead => return Some(token),
+                _ => {}
+            }
+        }
+    }
+    fallback
+}
+
+fn syntax_parser(
+    engine: &mut Engine,
+    keyword: &'static str,
+    roots: &'static [usize],
+) -> Result<
+    impl Fn(&[ImmutableString], &str, &mut Dynamic) -> SyntaxParserResult,
+    ParseError,
+> {
+    let tokens: Vec<_> = TOKENS
+        .iter()
+        .map(|&token| engine.get_interned_string(token))
+        .collect();
+    Ok(
+        move |symbols: &[ImmutableString], lookahead: &str, state: &mut Dynamic| {
+            // This deliberately trades persistent trace machinery for O(n^2)
+            // prefix work. n counts custom-syntax segments, not expression
+            // tokens. Unbounded grammars opt into this cost for long clauses.
+            let frontier = matching(roots, symbols, false)?;
+            if let Some(token) = select(&frontier, lookahead) {
+                return Ok(Some(tokens[token].clone()));
+            }
+            // Only acceptance reconstructs captures. The final state contains
+            // no frontier/counters; eval_syntax reads records, not the graph.
+            *state = finish(matching(roots, symbols, true)?, keyword)?;
+            Ok(None)
+        },
+    )
+}
 
 pub fn register_lookup<H0>(engine: &mut Engine, handler_0: H0) -> Result<(), ParseError>
 where
@@ -2410,7 +2299,8 @@ _ => Err("invalid custom syntax handler".into()),
 Ok(())
 }
 
-pub fn register__rule<H0, H3, H9, H10, H12, H14, H15, H17, H18, H19, H21, H22, H23, H24, H25, H26, H27, H28, H29>(engine: &mut Engine, handler_0: H0, handler_3: H3, handler_9: H9, handler_10: H10, handler_12: H12, handler_14: H14, handler_15: H15, handler_17: H17, handler_18: H18, handler_19: H19, handler_21: H21, handler_22: H22, handler_23: H23, handler_24: H24, handler_25: H25, handler_26: H26, handler_27: H27, handler_28: H28, handler_29: H29) -> Result<(), ParseError>
+#[allow(clippy::too_many_arguments)]
+pub fn register_symbol_rule<H0, H3, H9, H10, H12, H14, H15, H17, H18, H19, H21, H22, H23, H24, H25, H26, H27, H28, H29>(engine: &mut Engine, handler_0: H0, handler_3: H3, handler_9: H9, handler_10: H10, handler_12: H12, handler_14: H14, handler_15: H15, handler_17: H17, handler_18: H18, handler_19: H19, handler_21: H21, handler_22: H22, handler_23: H23, handler_24: H24, handler_25: H25, handler_26: H26, handler_27: H27, handler_28: H28, handler_29: H29) -> Result<(), ParseError>
 where
 H0: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
 H3: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,

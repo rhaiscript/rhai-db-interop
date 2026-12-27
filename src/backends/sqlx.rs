@@ -37,7 +37,7 @@ pub use super::plan::SqlTable as SqlxTable;
 
 use super::plan::{self, Outcome, Plan};
 use super::sql::{self, Dialect};
-use super::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
+use crate::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
 
 /// An existing SQLx pool for a supported database.
 #[derive(Clone)]

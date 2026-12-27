@@ -97,7 +97,7 @@ handoff with progress and newly agreed decisions after each slice.
   existing APIs cannot support the intended semantics.
 - This crate always provides the backend-neutral contract (no `db` feature):
   reads, mutations, and expression translation, tested with a mock backend:
-  `src/database.ungram`, `src/database.generated`, `src/lib.rs`,
+  `src/database.ungram`, `src/database.generated.rs`, `src/registration.rs`,
   `src/expression.rs`, tests under `tests/`, and registration through
   `db::register` on a Rhai engine.
 - Features are `db-sea-orm`, `db-sqlx` (adapters), and `db-sqlite`,
@@ -109,7 +109,7 @@ handoff with progress and newly agreed decisions after each slice.
   workers send Rhai values between threads. Rhai's `no_index`, `no_object`,
   and `no_custom_syntax` features are incompatible because this crate requires
   Rhai's arrays, maps, and custom-syntax APIs.
-  Shared SQL translation lives in `src/sql.rs`.
+  Shared SQL translation lives in `src/backends/sql.rs`.
 - The `db-sea-orm` feature provides a SeaORM 2.x adapter with an
   application-supplied pool, registered entities, a dedicated worker, typed
   result shapes, and a configurable array cap (default 100). Real SQLite and
@@ -124,7 +124,7 @@ handoff with progress and newly agreed decisions after each slice.
   implementers must translate symbolic expressions as well as captured values.
   `AssignmentOp::Rem` was added; backends must handle or explicitly reject it.
 - The combined `@` grammar (`src/database.ungram`, generated into an
-  approximately 93 KB `database.generated`) implements: keyed lookups (`@m[k]`, `@m.name`),
+  approximately 93 KB `database.generated.rs`) implements: keyed lookups (`@m[k]`, `@m.name`),
   `where` filters, `::all`, the read shorthand without `::all` when an
   `order`/`offset`/shape clause follows, `order` (unbounded keys), `offset`,
   `first`, `last`, `limit n`, `tail n`, `count`, `exists`, drafts
@@ -812,22 +812,22 @@ representation. Implement Diesel and SQLx together; implement REST separately.
 Exercise equivalent reads, writes, type conversions, and transaction
 guarantees with real databases.
 
-- **Diesel status:** implemented (`db-diesel`, `src/diesel.rs`) over
+- **Diesel status:** implemented (`db-diesel`, `src/backends/diesel.rs`) over
   application-supplied r2d2 pools (`DieselPool`, SQLite/PostgreSQL/MySQL), with
   `sea-query` as an internal SQL builder (user choice; not exposed). It is
   synchronous (no tokio). SQL is bound through a custom `QueryFragment`
   (`DynQuery`) and rows are decoded with `Row::get_value`. SQLite, PostgreSQL
   and MySQL are supported (MySQL: see Phase 6). Table definition
-  and request planning are shared with SQLx in `src/plan.rs`
+  and request planning are shared with SQLx in `src/backends/plan.rs`
   (`DieselTable`/`SqlxTable` are the same type). Tests are ported from SQLx
   (`tests/diesel*.rs`): SQLite 66 passed; PostgreSQL tests also passed
   locally against PostgreSQL 16 in a container (87 passed, 2 skipped; the
   fix needed was binding unsigned values on PostgreSQL). r2d2 pools cannot be closed, so no closed-pool test exists;
   an unreachable pool reports "database connection is closed or unavailable".
-- **Status:** SQLx is implemented (`db-sqlx`, `src/sqlx.rs`) for SQLite,
+- **Status:** SQLx is implemented (`db-sqlx`, `src/backends/sqlx.rs`) for SQLite,
   PostgreSQL and MySQL pools. Only REST remains for Phase 5. SQL translation (expressions,
   functions, date/time, value conversion) was moved from `sea_orm.rs` into the
-  shared `src/sql.rs` (`sea-query` based, compiled with either adapter), which both
+  shared `src/backends/sql.rs` (`sea-query` based, compiled with either adapter), which both
   adapters use. The SQLx worker/session/transaction code is adapted from, not
   shared with, the SeaORM adapter; unify it later if desired. Tables are
   registered with `SqlxTable` (name, `ColumnType`s, flags, key). Inserts use
@@ -904,7 +904,7 @@ Design notes:
   `register_has_one::<E, R>(model, name)` (require `E: Related<R>`) and loads
   them with `LoaderTrait::load_many`/`load_one`; names cannot collide with
   columns. Related reads are separate queries, so they are consistent only
-  inside a transaction. `src/plan.rs` rejects `With` for SQLx/Diesel.
+  inside a transaction. `src/backends/plan.rs` rejects `With` for SQLx/Diesel.
   Tests: `tests/relations.rs`. Docs updated.
 
 ### Lazy relations
@@ -1017,14 +1017,14 @@ line editor (key-based completion, history), wiring into the `rhai-console` host
 
 ## Generator and validation notes
 
-`src/database.generated` is about 93 KB with the updated generator, which
+`src/database.generated.rs` is about 93 KB with the updated generator, which
 supports unbounded repetitions, emits smaller source, and reports choice
 branches with numeric indices. The DB grammar uses `,+` separated repetitions for
 key lists, sort fields, relation names, and inline assignments; model metadata
 has no crate-imposed key-count limit. SeaORM 2.x itself limits derived composite
 primary-key types to 12 fields. Regenerate after any `.ungram` change.
 The `@` handler registration order in
-`src/lib.rs` must match the first nineteen grammar rules. The remaining
+`src/registration.rs` must match the first nineteen grammar rules. The remaining
 rules are reusable helpers, whose separate registrations are not installed.
 The generator requires every helper to start with a literal and uses a graph
 rather than enumerating complete paths.
@@ -1045,6 +1045,11 @@ operation on the completed query result; alternatives mixing sign tokens with
 `$expr$` are ambiguous to the generator. The user chose identifier-only grammar
 despite this boundary.
 Do not hand-format it: `--check` compares generated text exactly.
+
+The generated parser is publicly exported as `syntax`, compiled from
+`src/database.generated.rs` with a `#[path]` module declaration in
+`src/lib.rs`. The generator names the combined registration function
+`register_symbol_rule`; it was previously named `register__rule`.
 
 The `describe` slice passed 60 SeaORM/SQLite DB tests, 29 backend-neutral DB
 tests, four adapter unit tests, strict clippy, formatting and generator
@@ -1106,7 +1111,7 @@ rejected mutation state, and SQLite CRUD with a five-component key. The
 following checks passed:
 
 ```powershell
-rhai-syntax-gen --grammar src\database.ungram --output src\database.generated --check
+rhai-syntax-gen --grammar src\database.ungram --output src\database.generated.rs --check
 cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2
 cargo test --test db --locked --offline -j 2
 cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2 -- -D warnings
@@ -1114,7 +1119,7 @@ cargo fmt --all -- --check
 ```
 
 ```powershell
-rhai-syntax-gen --grammar src\database.ungram --output src\database.generated --check
+rhai-syntax-gen --grammar src\database.ungram --output src\database.generated.rs --check
 cargo test --tests --locked --offline
 cargo test --tests --locked --offline
 cargo clippy --tests --locked --offline -- -D warnings
@@ -1138,7 +1143,7 @@ cargo test --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offl
 cargo clippy --features db-sea-orm,db-sqlite,db-postgres --test db --locked --offline -j 2 -- -D warnings
 cargo test --test db --locked --offline -j 2
 cargo fmt --all
-rhai-syntax-gen --grammar src\database.ungram --output src\database.generated --check
+rhai-syntax-gen --grammar src\database.ungram --output src\database.generated.rs --check
 ```
 
 The backend-neutral run preceded the final null-inequality change; the final

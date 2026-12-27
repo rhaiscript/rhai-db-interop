@@ -43,7 +43,7 @@ pub use super::plan::SqlTable as DieselTable;
 
 use super::plan::{self, Outcome};
 use super::sql::{self, Dialect};
-use super::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
+use crate::{Backend, FieldInfo, Model, Mutation, MutationResult, Read, ReadResult};
 
 /// An existing `r2d2` pool for a supported database.
 #[derive(Clone)]

@@ -97,8 +97,8 @@ let name: String = engine.eval("@users[42].name")?;
 
 ## Development
 
-Grammar: `src/database.ungram`; regenerate `src/database.generated` with
-`rhai-syntax-gen --grammar src/database.ungram --output src/database.generated` (`--check` to verify).
+Grammar: `src/database.ungram`; regenerate `src/database.generated.rs` with
+`rhai-syntax-gen --grammar src/database.ungram --output src/database.generated.rs`.
 
 ```sh
 cargo test --features db-sea-orm,db-sqlite,db-postgres --test db

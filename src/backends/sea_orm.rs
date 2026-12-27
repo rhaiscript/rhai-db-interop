@@ -28,7 +28,7 @@ use sea_orm::{
 };
 
 use super::sql::{self, Columns, Dialect};
-use super::{
+use crate::{
     AssignmentOp, Backend, Condition, Field, FieldInfo, FieldType, Model, Mutation, MutationResult,
     Operator, Read, ReadResult, SortDirection,
 };

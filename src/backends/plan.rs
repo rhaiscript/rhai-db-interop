@@ -19,7 +19,7 @@ use sea_query::{
 pub use sea_query::ColumnType;
 
 use super::sql::{self, Columns, Dialect};
-use super::{
+use crate::{
     AssignmentOp, Condition, Field, FieldInfo, Model, Mutation, Operator, Read, SortDirection,
 };
 
