@@ -56,7 +56,14 @@ Filters accept field and variable names, primitive literals, arithmetic, compari
 
 ### Names and values
 
-- A name that is both a field and a Rhai variable is an error before the query runs.
+- A bare name that is both a field and a Rhai variable is an error before the query runs. Use
+  `{{expr}}` to evaluate a Rhai block once and bind its value, and `@{field}` to force a model field
+  (`where @{age} == {{age}}`). Names in a double block are never resolved as fields.
+  `{{...}}` cannot be a standalone filter. `@{field}` outside a database expression errors.
+- Double blocks must have adjacent opening and closing braces. If positions are unavailable
+  (including with Rhai's `no_position` feature), nested blocks are accepted without that check.
+- Explicit field references work in filters and update expressions; ordering and assignment targets
+  use bare names, and insert values cannot reference database fields.
 - Column-free subexpressions are evaluated once in Rhai and bound as values, except database-specific
   date/time functions.
 - With a column, `== ()` means `IS NULL` and `!= ()` means `IS NOT NULL`. Variables holding `()` use
@@ -74,7 +81,8 @@ Filters accept field and variable names, primitive literals, arithmetic, compari
 ### Conditionals and null folding
 
 - `if`/`else if`/`else` becomes `CASE WHEN`; a missing `else` is `NULL`. Each branch must be a
-  single expression.
+  single expression. A single block around an `if` has the same behavior; `{{if ...}}` forces
+  Rhai evaluation instead.
 - Constant conditions are folded: a true arm ends the chain, a false or `()` arm is dropped.
 - `??` drops leading `()` operands, stops after the first non-null constant, and collapses to one
   operand when only one remains.

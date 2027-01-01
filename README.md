@@ -9,6 +9,8 @@ Well suited to **admin consoles**: a compact, guarded query DSL for administrato
 ```js
 @users[42].email                                    // keyed lookup
 @users where active && age > minimum order -age limit 10
+let age = 18;
+@users where @{age} > {{age}}                       // field vs Rhai variable
 @users[42] do update age += 1                       // atomic update
 @users where age < 18 do delete
 ```
@@ -36,7 +38,7 @@ Well suited to **admin consoles**: a compact, guarded query DSL for administrato
 
 ```toml
 # SeaORM with SQLite
-rhai-db-interop = { version = "0.1", features = ["db-sea-orm", "db-sqlite"] }
+rhai-db-interop = { version = "0.3", features = ["db-sea-orm", "db-sqlite"] }
 ```
 
 ```rust,ignore

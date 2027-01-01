@@ -7,7 +7,7 @@ Feature `db-sqlx` (SQLx 0.9). SQLx has no entity metadata, so each model is desc
 
 ```toml
 [dependencies]
-rhai-db-interop = { version = "0.1", features = ["db-sqlx", "db-sqlite"] }  # or db-postgres / db-mysql
+rhai-db-interop = { version = "0.3", features = ["db-sqlx", "db-sqlite"] }  # or db-postgres / db-mysql
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
@@ -85,6 +85,8 @@ offset-free strings, preserve offset-free input, and reject offset-bearing write
 
 ## Notes
 
+- Filters and update expressions use `@{field}` for an explicit column and `{{expr}}` for a Rhai
+  value when names clash; see [name clashes](syntax-tutorial.md#resolving-name-clashes).
 - JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
 - PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
 - UUID columns (feature `db-uuid`) are read as lower-case hyphenated strings and written from any string `uuid` accepts. SQLite and MySQL store them as 16 bytes (`BLOB`/`BINARY(16)`).

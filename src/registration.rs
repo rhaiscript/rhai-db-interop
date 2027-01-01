@@ -342,6 +342,7 @@ pub fn register_with_limit(
                 array_limit,
             )
         }),
+        positioned(move |_, _| Err("`@{field}` is only valid inside a database expression".into())),
     )
 }
 

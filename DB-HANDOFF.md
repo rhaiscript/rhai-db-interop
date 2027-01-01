@@ -1003,6 +1003,32 @@ line editor (key-based completion, history), wiring into the `rhai-console` host
   the intended rejection semantics; `db-big-decimal` rejects such values.
   Resolve the discrepancy rather than treating rounding as agreed behavior.
 
+## Name-clash expressions
+
+Bare names that are both a field and a Rhai variable remain an error, with
+suggestions for both explicit forms. Decided with the user (additive):
+`@{field}` always denotes a model field and `{{expr}}` evaluates a Rhai block
+as a bound value. The latter is not accepted as a standalone filter. A bare
+`if` or `{if ...}` retains normal database `CASE` semantics; a double block
+forces Rhai evaluation. The opening and closing braces of a double block must
+be adjacent when positions are available; with `no_position` or absent
+positions, nested block structure is sufficient.
+
+`FieldRef` is part of the existing generated `@` registration, not a separate
+custom syntax; `src/expression.rs` recognizes its captured AST and validates
+the field. Evaluating it outside a database expression returns an error.
+Double blocks are recognized in the unoptimized captured expression tree.
+Tests: `explicit_fields_and_values_resolve_collisions`,
+`explicit_syntax_reports_errors_and_checks_brace_adjacency`,
+`explicit_values_are_captured_once_for_lazy_queries_and_writes` and
+`sqlite_explicit_fields_and_values_disambiguate_names`.
+
+The explicit-syntax mock tests also pass with Rhai `no_position`. The SQLite
+suites passed for all three adapters. With dedicated PostgreSQL 16 and MySQL
+8.4 containers, the non-diagnostic PostgreSQL and MySQL integration tests
+passed for all three adapters. The two existing PostgreSQL cross-runtime
+diagnostics remained excluded.
+
 ## Deferred and open
 
 - Deferred: upsert, bulk insert, savepoints, and named connections.

@@ -1543,6 +1543,59 @@ fn sqlite_dsl_insert_update_and_delete_actions() {
 }
 
 #[test]
+fn sqlite_explicit_fields_and_values_disambiguate_names() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_db, backend) = runtime.block_on(setup());
+    let engine = engine(backend, 100);
+
+    // `age` is both a field and a variable; each explicit form picks one side.
+    assert_eq!(
+        engine
+            .eval::<rhai_db_interop::rhai::Array>("let age = 30; @users where @{age} == {{age}}")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<rhai_db_interop::rhai::Array>(
+                "let age = 1000; @users where @{age} < {{age + 1}}"
+            )
+            .unwrap()
+            .len(),
+        engine
+            .eval::<rhai_db_interop::rhai::Array>("@users::all")
+            .unwrap()
+            .len()
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("let age = 2; @users[42] do update age = @{age} + {{age}}")
+            .unwrap(),
+        1
+    );
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 32);
+    assert!(engine
+        .run("@users where @{nope} == 1")
+        .unwrap_err()
+        .to_string()
+        .contains("unknown field `@{nope}`"));
+    assert!(engine
+        .run("let x = true; @users where {{x}}")
+        .unwrap_err()
+        .to_string()
+        .contains("standalone filter"));
+    assert!(engine
+        .run("@{age}")
+        .unwrap_err()
+        .to_string()
+        .contains("only valid inside a database expression"));
+}
+
+#[test]
 fn sqlite_update_expressions_use_database_fields_atomically() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

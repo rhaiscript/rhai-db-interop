@@ -7,7 +7,7 @@ metadata come from the entity definition.
 
 ```toml
 [dependencies]
-rhai-db-interop = { version = "0.1", features = ["db-sea-orm", "db-sqlite"] }  # or db-postgres / db-mysql
+rhai-db-interop = { version = "0.3", features = ["db-sea-orm", "db-sqlite"] }  # or db-postgres / db-mysql
 sea-orm = { version = "2", features = ["runtime-tokio", "with-chrono", "sqlx-sqlite", "macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
@@ -66,6 +66,8 @@ db::register(&mut engine, Arc::new(backend))?;
 
   The relation name must not match a column or another relation of that model.
 - Models with unsupported result field types reject inserts before writing.
+- Filters and update expressions use `@{field}` for an explicit column and `{{expr}}` for a Rhai
+  value when names clash; see [name clashes](syntax-tutorial.md#resolving-name-clashes).
 - JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
 - PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
 - UUID columns (feature `db-uuid`) are read as lower-case hyphenated strings and written from any string `uuid` accepts. SQLite and MySQL store them as 16 bytes (`BLOB`/`BINARY(16)`).

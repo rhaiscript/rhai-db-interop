@@ -729,9 +729,9 @@ fn finish(frontier: Vec<Cursor>, keyword: &str) -> Result<Dynamic, ParseError> {
     ))
 }
 
-const TOKENS: &[&str] = &["$ident$", ",", "with", ".", "]", "$expr$", "[", "@", "first", "last", "limit", "tail", "count", "exists", "offset", "+", "-", "asc", "desc", "order", "where", "all", "::", "=>", "new", "=", "insert", "do", "+=", "-=", "*=", "/=", "%=", "update", "delete", "describe", "begin", ">", "commit", "rollback", "$block$", "transaction", ")", "("];
-const RULE_NAMES: &[&str] = &["Lookup", "BracketKey", "With", "Find", "Filter", "All", "Order", "Offset", "Shape", "FindAll", "Draft", "Patch", "Insert", "InsertBody", "InsertKey", "UpdateKey", "UpdateBody", "UpdateFilter", "UpdateAll", "DeleteKey", "DeleteBody", "DeleteFilter", "DeleteAll", "Describe", "Begin", "Commit", "Rollback", "Transaction", "Lazy", "Extend", "AssignmentOperator"];
-const LABELS: &[&str] = &["All", "AssignmentOperator", "Begin", "BracketKey", "Commit", "DeleteAll", "DeleteBody", "DeleteFilter", "DeleteKey", "Describe", "Draft", "Extend", "Filter", "Find", "FindAll", "Insert", "InsertBody", "InsertKey", "Lazy", "Lookup", "Offset", "Order", "Patch", "Rollback", "Shape", "Transaction", "UpdateAll", "UpdateBody", "UpdateFilter", "UpdateKey", "With", "body", "count", "direction", "dot_key", "exists", "field", "filter", "first", "key", "last", "lazy", "limit", "model", "offset", "op", "patch", "relation", "sort", "tail", "value"];
+const TOKENS: &[&str] = &["$ident$", ",", "with", ".", "]", "$expr$", "[", "@", "first", "last", "limit", "tail", "count", "exists", "offset", "+", "-", "asc", "desc", "order", "where", "all", "::", "=>", "new", "=", "insert", "do", "+=", "-=", "*=", "/=", "%=", "update", "delete", "describe", "begin", ">", "commit", "rollback", "$block$", "transaction", ")", "(", "}", "{"];
+const RULE_NAMES: &[&str] = &["Lookup", "BracketKey", "With", "Find", "Filter", "All", "Order", "Offset", "Shape", "FindAll", "Draft", "Patch", "Insert", "InsertBody", "InsertKey", "UpdateKey", "UpdateBody", "UpdateFilter", "UpdateAll", "DeleteKey", "DeleteBody", "DeleteFilter", "DeleteAll", "Describe", "Begin", "Commit", "Rollback", "Transaction", "Lazy", "Extend", "FieldRef", "AssignmentOperator"];
+const LABELS: &[&str] = &["All", "AssignmentOperator", "Begin", "BracketKey", "Commit", "DeleteAll", "DeleteBody", "DeleteFilter", "DeleteKey", "Describe", "Draft", "Extend", "FieldRef", "Filter", "Find", "FindAll", "Insert", "InsertBody", "InsertKey", "Lazy", "Lookup", "Offset", "Order", "Patch", "Rollback", "Shape", "Transaction", "UpdateAll", "UpdateBody", "UpdateFilter", "UpdateKey", "With", "body", "count", "direction", "dot_key", "exists", "field", "filter", "first", "key", "last", "lazy", "limit", "model", "offset", "op", "patch", "relation", "sort", "tail", "value"];
 const GRAPH: &[SyntaxInstruction] = &{
 use Instruction::*;
 [
@@ -1579,19 +1579,26 @@ Open { next: 839 },
 Token { token: 43, next: 840 },
 Token { token: 7, next: 841 },
 Accept { owner: 30 },
-Token { token: 25, next: 843 },
-Branch { label: "op", choice: 0, next: 844 },
-Token { token: 28, next: 843 },
-Branch { label: "op", choice: 1, next: 846 },
-Token { token: 29, next: 843 },
-Branch { label: "op", choice: 2, next: 848 },
-Token { token: 30, next: 843 },
-Branch { label: "op", choice: 3, next: 850 },
-Token { token: 31, next: 843 },
-Branch { label: "op", choice: 4, next: 852 },
-Token { token: 32, next: 843 },
-Branch { label: "op", choice: 5, next: 854 },
-Fork { children: &[845, 847, 849, 851, 853, 855] },
+Token { token: 44, next: 843 },
+Close { name: "field", next: 844 },
+Token { token: 0, next: 845 },
+Open { next: 846 },
+Token { token: 45, next: 847 },
+Token { token: 7, next: 848 },
+Accept { owner: 31 },
+Token { token: 25, next: 850 },
+Branch { label: "op", choice: 0, next: 851 },
+Token { token: 28, next: 850 },
+Branch { label: "op", choice: 1, next: 853 },
+Token { token: 29, next: 850 },
+Branch { label: "op", choice: 2, next: 855 },
+Token { token: 30, next: 850 },
+Branch { label: "op", choice: 3, next: 857 },
+Token { token: 31, next: 850 },
+Branch { label: "op", choice: 4, next: 859 },
+Token { token: 32, next: 850 },
+Branch { label: "op", choice: 5, next: 861 },
+Fork { children: &[852, 854, 856, 858, 860, 862] },
 ]
 };
 fn select(frontier: &[Cursor], lookahead: &str) -> Option<usize> {
@@ -2231,65 +2238,15 @@ _ => Err("invalid custom syntax handler".into()),
 Ok(())
 }
 
-pub fn register_assignment_operator<H30>(engine: &mut Engine, handler_30: H30) -> Result<(), ParseError>
+pub fn register_field_ref<H30>(engine: &mut Engine, handler_30: H30) -> Result<(), ParseError>
 where
 H30: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
 {
 let handler_30 = Shared::new(handler_30);
 {
 let handler_30 = Shared::clone(&handler_30);
-let parse = syntax_parser(engine, "=", &[856])?;
-engine.register_custom_syntax_with_state_raw("=", parse, false, move |context, inputs, state| {
-eval_syntax(context, inputs, state, |context, owner, captures| match owner {
-30 => handler_30(context, captures),
-_ => Err("invalid custom syntax handler".into()),
-})
-});
-}
-{
-let handler_30 = Shared::clone(&handler_30);
-let parse = syntax_parser(engine, "+=", &[856])?;
-engine.register_custom_syntax_with_state_raw("+=", parse, false, move |context, inputs, state| {
-eval_syntax(context, inputs, state, |context, owner, captures| match owner {
-30 => handler_30(context, captures),
-_ => Err("invalid custom syntax handler".into()),
-})
-});
-}
-{
-let handler_30 = Shared::clone(&handler_30);
-let parse = syntax_parser(engine, "-=", &[856])?;
-engine.register_custom_syntax_with_state_raw("-=", parse, false, move |context, inputs, state| {
-eval_syntax(context, inputs, state, |context, owner, captures| match owner {
-30 => handler_30(context, captures),
-_ => Err("invalid custom syntax handler".into()),
-})
-});
-}
-{
-let handler_30 = Shared::clone(&handler_30);
-let parse = syntax_parser(engine, "*=", &[856])?;
-engine.register_custom_syntax_with_state_raw("*=", parse, false, move |context, inputs, state| {
-eval_syntax(context, inputs, state, |context, owner, captures| match owner {
-30 => handler_30(context, captures),
-_ => Err("invalid custom syntax handler".into()),
-})
-});
-}
-{
-let handler_30 = Shared::clone(&handler_30);
-let parse = syntax_parser(engine, "/=", &[856])?;
-engine.register_custom_syntax_with_state_raw("/=", parse, false, move |context, inputs, state| {
-eval_syntax(context, inputs, state, |context, owner, captures| match owner {
-30 => handler_30(context, captures),
-_ => Err("invalid custom syntax handler".into()),
-})
-});
-}
-{
-let handler_30 = Shared::clone(&handler_30);
-let parse = syntax_parser(engine, "%=", &[856])?;
-engine.register_custom_syntax_with_state_raw("%=", parse, false, move |context, inputs, state| {
+let parse = syntax_sequence_parser(engine, &[7, 45, 0, 44], "syntax 30 1 1 1 0\ninput 0\nspan field 0 1\n");
+engine.register_custom_syntax_with_state_raw("@", parse, false, move |context, inputs, state| {
 eval_syntax(context, inputs, state, |context, owner, captures| match owner {
 30 => handler_30(context, captures),
 _ => Err("invalid custom syntax handler".into()),
@@ -2299,8 +2256,76 @@ _ => Err("invalid custom syntax handler".into()),
 Ok(())
 }
 
+pub fn register_assignment_operator<H31>(engine: &mut Engine, handler_31: H31) -> Result<(), ParseError>
+where
+H31: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
+{
+let handler_31 = Shared::new(handler_31);
+{
+let handler_31 = Shared::clone(&handler_31);
+let parse = syntax_parser(engine, "=", &[863])?;
+engine.register_custom_syntax_with_state_raw("=", parse, false, move |context, inputs, state| {
+eval_syntax(context, inputs, state, |context, owner, captures| match owner {
+31 => handler_31(context, captures),
+_ => Err("invalid custom syntax handler".into()),
+})
+});
+}
+{
+let handler_31 = Shared::clone(&handler_31);
+let parse = syntax_parser(engine, "+=", &[863])?;
+engine.register_custom_syntax_with_state_raw("+=", parse, false, move |context, inputs, state| {
+eval_syntax(context, inputs, state, |context, owner, captures| match owner {
+31 => handler_31(context, captures),
+_ => Err("invalid custom syntax handler".into()),
+})
+});
+}
+{
+let handler_31 = Shared::clone(&handler_31);
+let parse = syntax_parser(engine, "-=", &[863])?;
+engine.register_custom_syntax_with_state_raw("-=", parse, false, move |context, inputs, state| {
+eval_syntax(context, inputs, state, |context, owner, captures| match owner {
+31 => handler_31(context, captures),
+_ => Err("invalid custom syntax handler".into()),
+})
+});
+}
+{
+let handler_31 = Shared::clone(&handler_31);
+let parse = syntax_parser(engine, "*=", &[863])?;
+engine.register_custom_syntax_with_state_raw("*=", parse, false, move |context, inputs, state| {
+eval_syntax(context, inputs, state, |context, owner, captures| match owner {
+31 => handler_31(context, captures),
+_ => Err("invalid custom syntax handler".into()),
+})
+});
+}
+{
+let handler_31 = Shared::clone(&handler_31);
+let parse = syntax_parser(engine, "/=", &[863])?;
+engine.register_custom_syntax_with_state_raw("/=", parse, false, move |context, inputs, state| {
+eval_syntax(context, inputs, state, |context, owner, captures| match owner {
+31 => handler_31(context, captures),
+_ => Err("invalid custom syntax handler".into()),
+})
+});
+}
+{
+let handler_31 = Shared::clone(&handler_31);
+let parse = syntax_parser(engine, "%=", &[863])?;
+engine.register_custom_syntax_with_state_raw("%=", parse, false, move |context, inputs, state| {
+eval_syntax(context, inputs, state, |context, owner, captures| match owner {
+31 => handler_31(context, captures),
+_ => Err("invalid custom syntax handler".into()),
+})
+});
+}
+Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn register_symbol_rule<H0, H3, H9, H10, H12, H14, H15, H17, H18, H19, H21, H22, H23, H24, H25, H26, H27, H28, H29>(engine: &mut Engine, handler_0: H0, handler_3: H3, handler_9: H9, handler_10: H10, handler_12: H12, handler_14: H14, handler_15: H15, handler_17: H17, handler_18: H18, handler_19: H19, handler_21: H21, handler_22: H22, handler_23: H23, handler_24: H24, handler_25: H25, handler_26: H26, handler_27: H27, handler_28: H28, handler_29: H29) -> Result<(), ParseError>
+pub fn register_symbol_rule<H0, H3, H9, H10, H12, H14, H15, H17, H18, H19, H21, H22, H23, H24, H25, H26, H27, H28, H29, H30>(engine: &mut Engine, handler_0: H0, handler_3: H3, handler_9: H9, handler_10: H10, handler_12: H12, handler_14: H14, handler_15: H15, handler_17: H17, handler_18: H18, handler_19: H19, handler_21: H21, handler_22: H22, handler_23: H23, handler_24: H24, handler_25: H25, handler_26: H26, handler_27: H27, handler_28: H28, handler_29: H29, handler_30: H30) -> Result<(), ParseError>
 where
 H0: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
 H3: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
@@ -2321,6 +2346,7 @@ H26: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Syn
 H27: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
 H28: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
 H29: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
+H30: for<'a> Fn(&mut EvalContext, SyntaxCaptures<'a>) -> RhaiResult + Send + Sync + 'static,
 {
 let handler_0 = Shared::new(handler_0);
 let handler_3 = Shared::new(handler_3);
@@ -2341,6 +2367,7 @@ let handler_26 = Shared::new(handler_26);
 let handler_27 = Shared::new(handler_27);
 let handler_28 = Shared::new(handler_28);
 let handler_29 = Shared::new(handler_29);
+let handler_30 = Shared::new(handler_30);
 {
 let handler_0 = Shared::clone(&handler_0);
 let handler_3 = Shared::clone(&handler_3);
@@ -2361,7 +2388,8 @@ let handler_26 = Shared::clone(&handler_26);
 let handler_27 = Shared::clone(&handler_27);
 let handler_28 = Shared::clone(&handler_28);
 let handler_29 = Shared::clone(&handler_29);
-let parse = syntax_parser(engine, "@", &[27, 133, 391, 403, 432, 484, 528, 600, 638, 653, 667, 676, 682, 686, 690, 694, 701, 755, 842])?;
+let handler_30 = Shared::clone(&handler_30);
+let parse = syntax_parser(engine, "@", &[27, 133, 391, 403, 432, 484, 528, 600, 638, 653, 667, 676, 682, 686, 690, 694, 701, 755, 842, 849])?;
 engine.register_custom_syntax_with_state_raw("@", parse, false, move |context, inputs, state| {
 eval_syntax(context, inputs, state, |context, owner, captures| match owner {
 0 => handler_0(context, captures),
@@ -2383,6 +2411,7 @@ eval_syntax(context, inputs, state, |context, owner, captures| match owner {
 27 => handler_27(context, captures),
 28 => handler_28(context, captures),
 29 => handler_29(context, captures),
+30 => handler_30(context, captures),
 _ => Err("invalid custom syntax handler".into()),
 })
 });

@@ -8,7 +8,7 @@ No async runtime is needed.
 
 ```toml
 [dependencies]
-rhai-db-interop = { version = "0.1", features = ["db-diesel", "db-sqlite"] }  # or db-postgres / db-mysql
+rhai-db-interop = { version = "0.3", features = ["db-diesel", "db-sqlite"] }  # or db-postgres / db-mysql
 diesel = { version = "2.4", features = ["r2d2", "sqlite"] }
 ```
 
@@ -79,6 +79,8 @@ offset-free strings, preserve offset-free input, and reject offset-bearing write
 
 ## Notes
 
+- Filters and update expressions use `@{field}` for an explicit column and `{{expr}}` for a Rhai
+  value when names clash; see [name clashes](syntax-tutorial.md#resolving-name-clashes).
 - JSON columns (`ColumnType::Json`/`JsonBinary`) are read and written as JSON text; PostgreSQL needs `jsonb`.
 - PostgreSQL-only array columns (`ColumnType::Array(RcOrArc::new(ColumnType::Text))`; bool, integer, float or text elements) map to Rhai arrays. See the [reference](reference.md#3-filter-expressions).
 - UUID columns (feature `db-uuid`) are read as lower-case hyphenated strings and written from any string `uuid` accepts. SQLite and MySQL store them as 16 bytes (`BLOB`/`BINARY(16)`).

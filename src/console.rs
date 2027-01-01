@@ -22,6 +22,7 @@ pub const DB_SYNTAX_HELP: &str = "\
 @model [where ...] [order +/-field, ...] [with relation, ...] [offset n] [first|last|limit n|tail n|count|exists]\n\
 \n\
     where: field, (), literals, arithmetic, comparisons, &&, ||, ??, if-else, in, like, ilike, matches\n\
+    name clashes: @{field} is a database field; {{expr}} is a Rhai value\n\
 \n\
     @model[...] / @model where ... do update field = <expr>, ...    update field value(s)\n\
     @model[...] / @model where ... do update => #{patch}            apply a patch to matching rows\n\

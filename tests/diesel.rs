@@ -1471,6 +1471,20 @@ fn sqlite_update_expressions_use_database_fields_atomically() {
     assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 34);
     assert_eq!(
         engine
+            .eval::<rhai_db_interop::rhai::Array>("let age = 34; @users where @{age} == {{age}}")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .eval::<i64>("let age = 0; @users[42] do update age = @{age} + {{age}}")
+            .unwrap(),
+        1
+    );
+    assert_eq!(engine.eval::<i64>("@users[42].age").unwrap(), 34);
+    assert_eq!(
+        engine
             .eval::<rhai_db_interop::rhai::Array>("@users where age - 4 == 30")
             .unwrap()
             .len(),

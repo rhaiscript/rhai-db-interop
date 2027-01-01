@@ -289,10 +289,61 @@ struct Built {
     is_unit_literal: bool,
 }
 
+fn field_reference(expr: &Expr) -> Option<&str> {
+    let Expr::Custom(custom, ..) = expr else {
+        return None;
+    };
+    if !custom
+        .tokens
+        .iter()
+        .map(|token| token.as_str())
+        .eq(["@", "{", "$ident$", "}"])
+    {
+        return None;
+    }
+    match custom.inputs.as_slice() {
+        [Expr::Variable(info, ..)] => Some(info.1.as_str()),
+        _ => None,
+    }
+}
+
+fn adjacent(left: Position, right: Position) -> bool {
+    match (left.line(), left.position(), right.line(), right.position()) {
+        (Some(left_line), Some(left_column), Some(right_line), Some(right_column)) => {
+            left_line == right_line && left_column.checked_add(1) == Some(right_column)
+        }
+        _ => true,
+    }
+}
+
+fn explicit_value(expr: &Expr) -> bool {
+    let Expr::Stmt(outer) = expr else {
+        return false;
+    };
+    let [Stmt::Block(inner)] = outer.statements() else {
+        return false;
+    };
+    adjacent(outer.position(), inner.position())
+        && adjacent(inner.end_position(), outer.end_position())
+}
+
 fn requires_database(expression: &Expression<'_>, model: &Model) -> bool {
     let mut required = false;
+    let mut skip_children_of = None;
     expression.walk(&mut Vec::new(), &mut |path| {
+        if let Some(depth) = skip_children_of {
+            if path.len() > depth {
+                return true;
+            }
+            skip_children_of = None;
+        }
         match path.last().copied() {
+            Some(ASTNode::Expr(expr)) if explicit_value(expr) => {
+                skip_children_of = Some(path.len());
+            }
+            Some(ASTNode::Expr(expr)) if field_reference(expr).is_some() => {
+                required = true;
+            }
             Some(ASTNode::Expr(Expr::Variable(info, ..)))
                 if info.2.is_empty()
                     && model
@@ -412,6 +463,13 @@ pub(super) fn translate_filter(
     let mut error: Option<Box<EvalAltResult>> = None;
     expression.walk(&mut Vec::new(), &mut |path| {
         match path.last().copied() {
+            Some(ASTNode::Expr(expr)) if explicit_value(expr) => {
+                error = Some(at(
+                    "standalone filter `{{ ... }}` must be a database field, not a Rhai value"
+                        .into(),
+                    expr.position(),
+                ));
+            }
             Some(ASTNode::Expr(expr @ Expr::BoolConstant(true, ..))) => {
                 error = Some(at(
                     "literal `where true` is not allowed; use `::all` for every row".into(),
@@ -460,6 +518,22 @@ pub(super) fn translate(
             error = Some("statements are unsupported in database filters".into());
             return false;
         };
+        if let Some(name) = field_reference(expr) {
+            if !model.fields.iter().any(|field| field.name == name) {
+                error = Some(at(
+                    format!("unknown field `@{{{name}}}`").into(),
+                    expr.position(),
+                ));
+                return false;
+            }
+            nodes.push((
+                path.len(),
+                Resolved::Value(Condition::Field(name.to_owned()), false),
+                expr.position(),
+            ));
+            skip_children_of = Some(path.len());
+            return true;
+        }
         if !matches!(
             expr,
             Expr::Variable(..)
@@ -510,7 +584,9 @@ pub(super) fn translate(
                 };
                 match (is_field, value) {
                     (true, Some(_)) => {
-                        Err(format!("`{name}` is both a model field and a Rhai variable").into())
+                        Err(format!(
+                            "`{name}` is both a model field and a Rhai variable; use `@{{{name}}}` for the field or `{{{{ {name} }}}}` for the Rhai value"
+                        ).into())
                     }
                     (true, None) => Ok(Resolved::Value(Condition::Field(name.to_owned()), false)),
                     (false, Some(value)) => Ok(Resolved::Value(Condition::Value(value), false)),

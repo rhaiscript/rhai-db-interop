@@ -875,6 +875,104 @@ fn field_collisions_and_unsupported_filters_fail_before_reading() {
 }
 
 #[test]
+fn explicit_fields_and_values_resolve_collisions() {
+    let (engine, backend) = setup();
+    for script in [
+        "let age = 30; @users where @{age} == {{age}}",
+        "let age = 30; @users where @{age} == {{if age > 10 { age + 1 } else { 0 }}}",
+        "@users where {if active { age } else { 0 }} == 30",
+        "let active = false; @users where @{active}",
+    ] {
+        let _ = engine
+            .eval::<Dynamic>(script)
+            .unwrap_or_else(|error| panic!("{script}: {error}"));
+    }
+
+    let requests = backend.requests.lock().unwrap();
+    assert!(matches!(&requests[0].1, Read::Filter(Condition::Binary {
+        op: Operator::Eq, left, right
+    }) if matches!(&**left, Condition::Field(name) if name == "age")
+        && matches!(&**right, Condition::Value(value) if value.as_int().unwrap() == 30)));
+    assert!(matches!(&requests[1].1, Read::Filter(Condition::Binary {
+        right, ..
+    }) if matches!(&**right, Condition::Value(value) if value.as_int().unwrap() == 31)));
+    assert!(matches!(&requests[2].1, Read::Filter(Condition::Binary {
+        left, ..
+    }) if matches!(&**left, Condition::Case { .. })));
+    assert!(matches!(&requests[3].1, Read::Filter(Condition::Field(name)) if name == "active"));
+}
+
+#[test]
+fn explicit_values_are_captured_once_for_lazy_queries_and_writes() {
+    let (mut engine, backend) = setup();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    engine.register_fn("increment", move |value: i64| {
+        called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        value + 1
+    });
+    engine
+        .run(
+            "let age = 30; let q = @@users where @{age} == {{increment(age)}}; \
+             @(q); @(q); @users[42] do update age = @{age} + {{increment(age)}}",
+        )
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let requests = backend.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (_, request) in requests.iter() {
+        assert!(
+            matches!(request, Read::Filter(Condition::Binary { right, .. })
+            if matches!(&**right, Condition::Value(value) if value.as_int().unwrap() == 31))
+        );
+    }
+    let mutations = backend.mutations.lock().unwrap();
+    assert!(matches!(&mutations[0], Mutation::Update { assignments, .. }
+        if matches!(&assignments[0].value, Condition::Binary { left, right, .. }
+            if matches!(&**left, Condition::Field(name) if name == "age")
+            && matches!(&**right, Condition::Value(value) if value.as_int().unwrap() == 31))));
+}
+
+#[test]
+fn explicit_syntax_reports_errors_and_checks_brace_adjacency() {
+    let (engine, backend) = setup();
+    let collision = engine
+        .run("let age = 30; @users where age == 30")
+        .unwrap_err()
+        .to_string();
+    assert!(collision.contains("@{age}"), "{collision}");
+    assert!(collision.contains("{{ age }}"), "{collision}");
+    for (script, message) in [
+        ("@users where @{missing} == 1", "unknown field `@{missing}`"),
+        ("@{age}", "only valid inside a database expression"),
+        ("let age = true; @users where {{age}}", "standalone filter"),
+        ("@users where @{age} == {{missing}}", "missing"),
+        (
+            "@users where @{age} == {{@{age}}}",
+            "only valid inside a database expression",
+        ),
+    ] {
+        let error = engine.run(script).unwrap_err().to_string();
+        assert!(error.contains(message), "{script}: {error}");
+    }
+    if rhai_db_interop::rhai::Position::new(1, 1).line().is_some() {
+        for script in [
+            "let age = 30; @users where @{age} == { {age}}",
+            "let age = 30; @users where @{age} == {{age} }",
+        ] {
+            assert!(engine.run(script).is_err(), "{script}");
+        }
+    } else {
+        engine
+            .run("let age = 30; @users where @{age} == { {age} }")
+            .unwrap();
+    }
+    let expected_requests =
+        usize::from(rhai_db_interop::rhai::Position::new(1, 1).line().is_none());
+    assert_eq!(backend.requests.lock().unwrap().len(), expected_requests);
+}
+
+#[test]
 fn column_free_subexpressions_are_evaluated_once() {
     let (mut engine, backend) = setup();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -66,7 +66,28 @@ let minimum = 18;
 - Column-free subexpressions (`minimum * 2`) are evaluated once in Rhai and bound as values.
 
 > [!WARNING]
-> A name that is both a column and a variable is an error. `where true` is rejected; use `::all`.
+> A bare name that is both a column and a variable is an error. `where true` is rejected; use `::all`.
+
+### Resolving name clashes
+
+Use explicit forms to force one meaning:
+
+```js
+let location = "Oslo";
+@orders where @{location} == {{location}}   // column compared to the variable
+@orders[42] do update location = {{location}}
+@orders where @{location} == {{ if location == "" { "unknown" } else { location } }}
+```
+
+- `{{expr}}` evaluates a Rhai block once and binds its value; names inside it are never columns.
+  It cannot be the entire filter (`where {{condition}}`).
+- `@{field}` is always a model column; unknown fields are errors. It works in filters and update
+  expressions, but is an error when evaluated outside a database expression.
+- A bare `if` or `{if ...}` still translates to SQL `CASE` when it references fields; use
+  `{{if ...}}` to force Rhai evaluation.
+- Bare names keep working when there is no clash. The two opening braces and the two closing
+  braces must each be adjacent; if Rhai positions are unavailable (for example with
+  `no_position`), nested blocks are accepted without this adjacency check.
 
 ### Functions
 
@@ -253,6 +274,7 @@ Prints fields, types, key order and known nullability/defaults via `print`, and 
 | `CAST` | Use `??`, `coalesce`, or convert in Rhai |
 | `BETWEEN` | Write `age >= a && age <= b` |
 | Ordering by expressions, `NULLS FIRST/LAST` | Order by fields only |
+| Explicit fields in `order`, assignment targets or insert values | Use bare field names for order and assignment targets; insert values cannot reference fields |
 | `INSERT ... SELECT`, `RETURNING` clauses | Insert returns the stored record |
 | Multi-table `UPDATE`/`DELETE` | Single model per statement |
 | DDL (`CREATE`, `ALTER`, `DROP`), `TRUNCATE` | Out of scope; use migrations |
